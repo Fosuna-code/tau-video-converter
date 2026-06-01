@@ -1,0 +1,9 @@
+[package]
+name = "tau-video-converter"
+version = "0.1.0"
+edition = "2021"
+description = "Tau video pipeline worker"
+
+[[bin]]
+name = "video-worker"
+path = "src/main.rs"

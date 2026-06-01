@@ -1,0 +1,62 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ReadRawInputObjects",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject"
+      ],
+      "Resource": "arn:aws:s3:::${ALLOWED_RAW_BUCKET}/${ALLOWED_RAW_PREFIX}*"
+    },
+    {
+      "Sid": "WriteHlsOutputObjects",
+      "Effect": "Allow",
+      "Action": [
+        "s3:PutObject"
+      ],
+      "Resource": "arn:aws:s3:::${OUTPUT_BUCKET}/${OUTPUT_PREFIX_BASE}*"
+    },
+    {
+      "Sid": "ReadBucketLocations",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetBucketLocation"
+      ],
+      "Resource": [
+        "arn:aws:s3:::${ALLOWED_RAW_BUCKET}",
+        "arn:aws:s3:::${OUTPUT_BUCKET}"
+      ]
+    },
+    {
+      "Sid": "ListRawInputPrefixForHealthCheck",
+      "Effect": "Allow",
+      "Action": [
+        "s3:ListBucket"
+      ],
+      "Resource": "arn:aws:s3:::${ALLOWED_RAW_BUCKET}",
+      "Condition": {
+        "StringLike": {
+          "s3:prefix": [
+            "${ALLOWED_RAW_PREFIX}*"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "ListHlsOutputPrefixForHealthCheck",
+      "Effect": "Allow",
+      "Action": [
+        "s3:ListBucket"
+      ],
+      "Resource": "arn:aws:s3:::${OUTPUT_BUCKET}",
+      "Condition": {
+        "StringLike": {
+          "s3:prefix": [
+            "${OUTPUT_PREFIX_BASE}*"
+          ]
+        }
+      }
+    }
+  ]
+}

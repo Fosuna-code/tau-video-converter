@@ -1,0 +1,71 @@
+[Unit]
+Description=Tau Video Worker — HLS encoder
+Documentation=https://github.com/tau/video-worker
+# Wait for network before starting — worker needs Redis, Postgres, S3
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=video-worker
+Group=video-worker
+
+# All secrets and config come from this file — never hardcode in the unit
+EnvironmentFile=/etc/video-worker/env
+
+# Run --check before starting. If any check fails, the service does not start.
+# systemd treats a non-zero ExecStartPre exit as a failure and will not call ExecStart.
+# journalctl -u video-worker shows exactly which check failed.
+ExecStartPre=/usr/local/bin/video-worker --check
+
+ExecStart=/usr/local/bin/video-worker
+
+# Restart on crash but not on clean exit (exit code 0).
+# If the binary exits 0 (e.g. finished all work), don't restart.
+# If it crashes (non-zero), wait 15s and retry.
+Restart=on-failure
+RestartSec=15
+
+# Stop trying after 5 failures in 5 minutes — something is systemically wrong.
+# An operator should investigate rather than letting it hammer the DB/Redis.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+# Graceful shutdown: send SIGTERM, give the process 90 seconds to finish
+# the current encode stage before SIGKILL.
+# Our code kills ffmpeg and exits cleanly on SIGTERM — 90s is generous.
+TimeoutStopSec=90
+
+# Log to systemd journal — view with: journalctl -u video-worker -f
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=video-worker
+
+# ── Security hardening ────────────────────────────────────────────────────────
+# Prevent the process from gaining new privileges (setuid, capabilities)
+NoNewPrivileges=true
+
+# Give the process a private /tmp — isolates temp files from other services
+PrivateTmp=true
+
+# Mount / and /usr read-only. The process cannot write system files.
+# ReadWritePaths carves out an exception for the work directory.
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/video-worker/work
+
+# Drop all capabilities — the worker is an unprivileged network client
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+# Only allow IPv4 and IPv6 sockets (Redis, Postgres, S3 — all TCP)
+RestrictAddressFamilies=AF_INET AF_INET6
+
+# Prevent writing to kernel ring buffer, loading kernel modules, etc.
+RestrictNamespaces=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+
+[Install]
+WantedBy=multi-user.target
