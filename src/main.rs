@@ -2,19 +2,20 @@ use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::path::PathBuf;
 use std::process::{Command, Output};
-use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tau_video_converter::config;
+use tau_video_converter::repo::VideoJobRepository;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-fn main() {
+#[tokio::main]
+async fn main() {
     let args: Vec<String> = env::args().collect();
 
     match args.get(1).map(String::as_str) {
         Some("--check") => {
-            if let Err(error) = run_check() {
+            if let Err(error) = run_check().await {
                 eprintln!("[FAIL] {error}");
                 std::process::exit(1);
             }
@@ -30,7 +31,7 @@ fn main() {
             print_help();
             std::process::exit(2);
         }
-        None => run_idle(),
+        None => run_idle().await,
     }
 }
 
@@ -43,14 +44,27 @@ fn print_help() {
     println!("  video-worker             Idle placeholder until worker milestones are implemented");
 }
 
-fn run_idle() -> ! {
+async fn run_idle() -> ! {
+    if let Err(error) = run_startup().await {
+        eprintln!("[FAIL] startup: {error}");
+        std::process::exit(1);
+    }
+
     eprintln!("video-worker runtime is not implemented yet; Milestone 0 placeholder is idling");
     loop {
-        thread::sleep(Duration::from_secs(3600));
+        tokio::time::sleep(Duration::from_secs(3600)).await;
     }
 }
 
-fn run_check() -> Result<(), String> {
+async fn run_startup() -> Result<(), String> {
+    let worker_config = config::WorkerConfig::from_env().map_err(|error| error.to_string())?;
+    VideoJobRepository::connect_and_migrate(&worker_config.database_url)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+async fn run_check() -> Result<(), String> {
     let mut failures = Vec::new();
 
     step(
@@ -67,6 +81,13 @@ fn run_check() -> Result<(), String> {
         || check_tcp_url("DATABASE_URL", 5432),
         &mut failures,
     );
+    match check_postgres_migrations().await {
+        Ok(()) => println!("[OK] postgres migrations"),
+        Err(error) => {
+            println!("[FAIL] postgres migrations: {error}");
+            failures.push(format!("postgres migrations: {error}"));
+        }
+    }
     step(
         "redis tcp",
         || check_tcp_url("REDIS_URL", 6379),
@@ -129,25 +150,27 @@ fn check_required_env() -> Result<(), String> {
     }
 
     let mut missing_groups = Vec::new();
-    if resolve_region().is_err() {
+    if config::resolve_region().is_err() {
         missing_groups.push("AWS_REGION or AWS_S3_REGION_NAME");
     }
-    if resolve_bucket("ALLOWED_RAW_BUCKET").is_err() {
+    if config::resolve_bucket("ALLOWED_RAW_BUCKET").is_err() {
         missing_groups.push("ALLOWED_RAW_BUCKET or AWS_STORAGE_BUCKET_NAME");
     }
-    if resolve_bucket("OUTPUT_BUCKET").is_err() {
+    if config::resolve_bucket("OUTPUT_BUCKET").is_err() {
         missing_groups.push("OUTPUT_BUCKET or AWS_STORAGE_BUCKET_NAME");
     }
 
     if missing_groups.is_empty() {
-        Ok(())
+        config::optional_positive_u64("JOB_LOCK_SECONDS", config::DEFAULT_JOB_LOCK_SECONDS)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
     } else {
         Err(format!("missing or empty: {}", missing_groups.join(", ")))
     }
 }
 
 fn check_work_dir() -> Result<(), String> {
-    let work_dir = env_path("WORK_DIR")?;
+    let work_dir = config::env_path("WORK_DIR").map_err(|error| error.to_string())?;
     let metadata = fs::metadata(&work_dir)
         .map_err(|error| format!("cannot stat {}: {error}", work_dir.display()))?;
 
@@ -177,7 +200,7 @@ fn check_work_dir() -> Result<(), String> {
 }
 
 fn check_disk_space() -> Result<(), String> {
-    let work_dir = env_path("WORK_DIR")?;
+    let work_dir = config::env_path("WORK_DIR").map_err(|error| error.to_string())?;
     let min_free_mb = env::var("MIN_FREE_DISK_MB")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
@@ -266,7 +289,7 @@ fn check_tcp_url(env_name: &str, default_port: u16) -> Result<(), String> {
 }
 
 fn check_aws_identity() -> Result<(), String> {
-    let region = resolve_region()?;
+    let region = config::resolve_region().map_err(|error| error.to_string())?;
     command_success(
         "aws",
         &[
@@ -281,11 +304,15 @@ fn check_aws_identity() -> Result<(), String> {
 }
 
 fn check_s3_access() -> Result<(), String> {
-    let region = resolve_region()?;
-    let raw_bucket = resolve_bucket("ALLOWED_RAW_BUCKET")?;
-    let raw_prefix = required_env("ALLOWED_RAW_PREFIX")?;
-    let output_bucket = resolve_bucket("OUTPUT_BUCKET")?;
-    let output_prefix = required_env("OUTPUT_PREFIX_BASE")?;
+    let region = config::resolve_region().map_err(|error| error.to_string())?;
+    let raw_bucket =
+        config::resolve_bucket("ALLOWED_RAW_BUCKET").map_err(|error| error.to_string())?;
+    let raw_prefix =
+        config::required_env("ALLOWED_RAW_PREFIX").map_err(|error| error.to_string())?;
+    let output_bucket =
+        config::resolve_bucket("OUTPUT_BUCKET").map_err(|error| error.to_string())?;
+    let output_prefix =
+        config::required_env("OUTPUT_PREFIX_BASE").map_err(|error| error.to_string())?;
 
     check_bucket_location(&region, &raw_bucket)?;
     check_bucket_location(&region, &output_bucket)?;
@@ -428,29 +455,12 @@ fn parse_endpoint(url: &str, default_port: u16) -> Result<String, String> {
     }
 }
 
-fn env_path(name: &str) -> Result<PathBuf, String> {
-    required_env(name).map(PathBuf::from)
-}
-
-fn resolve_region() -> Result<String, String> {
-    required_env("AWS_REGION").or_else(|_| required_env("AWS_S3_REGION_NAME"))
-}
-
-fn resolve_bucket(primary_name: &str) -> Result<String, String> {
-    required_env(primary_name).or_else(|_| required_env("AWS_STORAGE_BUCKET_NAME"))
-}
-
-fn required_env(name: &str) -> Result<String, String> {
-    env::var(name)
-        .map(|value| value.trim().to_string())
-        .map_err(|_| format!("{name} is missing"))
-        .and_then(|value| {
-            if value.is_empty() {
-                Err(format!("{name} is empty"))
-            } else {
-                Ok(value)
-            }
-        })
+async fn check_postgres_migrations() -> Result<(), String> {
+    let database_url = config::database_url_from_env().map_err(|error| error.to_string())?;
+    VideoJobRepository::connect_and_migrate(&database_url)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(())
 }
 
 fn output_text(output: &Output) -> String {
