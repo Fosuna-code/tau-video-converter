@@ -5,7 +5,12 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::process::{Command, Output};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tau_video_converter::config;
-use tau_video_converter::repo::VideoJobRepository;
+use tau_video_converter::redis_queue::{
+    parse_job_payload, RedisPayloadError, RedisQueue, RedisStreamMessage,
+};
+use tau_video_converter::repo::{
+    ClaimJobResult, ClaimNotReady, ClaimNotReadyReason, VideoJobRepository,
+};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -31,7 +36,7 @@ async fn main() {
             print_help();
             std::process::exit(2);
         }
-        None => run_idle().await,
+        None => run_worker().await,
     }
 }
 
@@ -41,27 +46,151 @@ fn print_help() {
     println!("Usage:");
     println!("  video-worker --check     Validate Milestone 0 EC2 readiness");
     println!("  video-worker --version   Print version");
-    println!("  video-worker             Idle placeholder until worker milestones are implemented");
+    println!("  video-worker             Consume Redis Stream jobs and claim work in PostgreSQL");
 }
 
-async fn run_idle() -> ! {
-    if let Err(error) = run_startup().await {
-        eprintln!("[FAIL] startup: {error}");
+async fn run_worker() -> ! {
+    if let Err(error) = run_worker_loop().await {
+        eprintln!("[FAIL] worker: {error}");
         std::process::exit(1);
     }
 
-    eprintln!("video-worker runtime is not implemented yet; Milestone 0 placeholder is idling");
+    std::process::exit(0);
+}
+
+async fn run_worker_loop() -> Result<(), String> {
+    let worker_config = config::WorkerConfig::from_env().map_err(|error| error.to_string())?;
+    let repository = VideoJobRepository::connect_and_migrate(&worker_config.database_url)
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut redis_queue = RedisQueue::connect(
+        &worker_config.redis_url,
+        worker_config.redis_stream.clone(),
+        worker_config.redis_group.clone(),
+        worker_config.redis_consumer.clone(),
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+
+    redis_queue
+        .ensure_group()
+        .await
+        .map_err(|error| error.to_string())?;
+
+    let pending_messages = redis_queue
+        .recover_pending()
+        .await
+        .map_err(|error| error.to_string())?;
+    if !pending_messages.is_empty() {
+        eprintln!(
+            "recovered {} pending Redis message(s)",
+            pending_messages.len()
+        );
+    }
+
+    for message in pending_messages {
+        process_redis_message(&repository, &mut redis_queue, &worker_config, message).await?;
+    }
+
     loop {
-        tokio::time::sleep(Duration::from_secs(3600)).await;
+        let messages = redis_queue
+            .read_new()
+            .await
+            .map_err(|error| error.to_string())?;
+
+        for message in messages {
+            process_redis_message(&repository, &mut redis_queue, &worker_config, message).await?;
+        }
     }
 }
 
-async fn run_startup() -> Result<(), String> {
-    let worker_config = config::WorkerConfig::from_env().map_err(|error| error.to_string())?;
-    VideoJobRepository::connect_and_migrate(&worker_config.database_url)
+async fn process_redis_message(
+    repository: &VideoJobRepository,
+    redis_queue: &mut RedisQueue,
+    worker_config: &config::WorkerConfig,
+    message: RedisStreamMessage,
+) -> Result<(), String> {
+    let payload = match parse_job_payload(&message) {
+        Ok(payload) => payload,
+        Err(error) => {
+            eprintln!(
+                "acking invalid Redis message {}: {}",
+                message.message_id,
+                describe_payload_error(&error)
+            );
+            redis_queue
+                .ack(&message.message_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            return Ok(());
+        }
+    };
+
+    let claim_result = repository
+        .claim_job(
+            payload.job_id,
+            &worker_config.worker_id,
+            worker_config.job_lock_seconds,
+        )
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| {
+            format!(
+                "database claim failed for Redis message {} job {} before XACK: {error}",
+                payload.message_id, payload.job_id
+            )
+        })?;
+
+    match claim_result {
+        ClaimJobResult::Claimed(job) => {
+            eprintln!(
+                "claimed job {} from Redis message {}; acking after DB advancement",
+                job.id, payload.message_id
+            );
+            redis_queue
+                .ack(&payload.message_id)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        ClaimJobResult::AlreadyTerminal(job) => {
+            eprintln!(
+                "acking Redis message {} for terminal job {} status {}",
+                payload.message_id, job.id, job.status
+            );
+            redis_queue
+                .ack(&payload.message_id)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        ClaimJobResult::NotReady(not_ready) if should_ack_not_ready(&not_ready) => {
+            eprintln!(
+                "acking Redis message {} for non-retryable claim result: {:?}",
+                payload.message_id, not_ready.reason
+            );
+            redis_queue
+                .ack(&payload.message_id)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        ClaimJobResult::NotReady(not_ready) => {
+            eprintln!(
+                "leaving Redis message {} pending for retryable claim result: {:?}",
+                payload.message_id, not_ready.reason
+            );
+        }
+    }
+
     Ok(())
+}
+
+fn should_ack_not_ready(not_ready: &ClaimNotReady) -> bool {
+    matches!(
+        not_ready.reason,
+        ClaimNotReadyReason::Missing | ClaimNotReadyReason::AttemptBudgetExhausted
+    )
+}
+
+fn describe_payload_error(error: &RedisPayloadError) -> String {
+    error.to_string()
 }
 
 async fn run_check() -> Result<(), String> {
@@ -148,6 +277,13 @@ fn check_required_env() -> Result<(), String> {
     if !missing.is_empty() {
         return Err(format!("missing or empty: {}", missing.join(", ")));
     }
+
+    config::optional_env("REDIS_STREAM", config::DEFAULT_REDIS_STREAM)
+        .map_err(|error| error.to_string())?;
+    config::optional_env("REDIS_GROUP", config::DEFAULT_REDIS_GROUP)
+        .map_err(|error| error.to_string())?;
+    config::optional_env("REDIS_CONSUMER", config::DEFAULT_REDIS_CONSUMER)
+        .map_err(|error| error.to_string())?;
 
     let mut missing_groups = Vec::new();
     if config::resolve_region().is_err() {
@@ -485,7 +621,8 @@ fn now_millis() -> u128 {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_endpoint;
+    use super::{parse_endpoint, should_ack_not_ready};
+    use tau_video_converter::repo::{ClaimNotReady, ClaimNotReadyReason};
 
     #[test]
     fn parses_postgres_url_with_credentials() {
@@ -509,5 +646,30 @@ mod tests {
             parse_endpoint("redis://[2001:db8::1]:6380/0", 6379).unwrap(),
             "[2001:db8::1]:6380"
         );
+    }
+
+    #[test]
+    fn acks_only_non_retryable_not_ready_claim_results() {
+        let missing = ClaimNotReady {
+            job: None,
+            reason: ClaimNotReadyReason::Missing,
+        };
+        let attempt_budget = ClaimNotReady {
+            job: None,
+            reason: ClaimNotReadyReason::AttemptBudgetExhausted,
+        };
+        let processing = ClaimNotReady {
+            job: None,
+            reason: ClaimNotReadyReason::CurrentlyProcessing,
+        };
+        let retry_after = ClaimNotReady {
+            job: None,
+            reason: ClaimNotReadyReason::RetryAfterNotDue,
+        };
+
+        assert!(should_ack_not_ready(&missing));
+        assert!(should_ack_not_ready(&attempt_budget));
+        assert!(!should_ack_not_ready(&processing));
+        assert!(!should_ack_not_ready(&retry_after));
     }
 }

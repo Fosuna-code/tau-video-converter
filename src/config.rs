@@ -3,11 +3,17 @@ use std::env;
 use std::path::PathBuf;
 
 pub const DEFAULT_JOB_LOCK_SECONDS: u64 = 7200;
+pub const DEFAULT_REDIS_STREAM: &str = "video:jobs";
+pub const DEFAULT_REDIS_GROUP: &str = "video-pipeline";
+pub const DEFAULT_REDIS_CONSUMER: &str = "video-ec2-1";
 
 #[derive(Debug, Clone)]
 pub struct WorkerConfig {
     pub database_url: String,
     pub redis_url: String,
+    pub redis_stream: String,
+    pub redis_group: String,
+    pub redis_consumer: String,
     pub worker_id: String,
     pub allowed_raw_prefix: String,
     pub output_prefix_base: String,
@@ -20,10 +26,16 @@ pub struct WorkerConfig {
 
 impl WorkerConfig {
     pub fn from_env() -> Result<Self, ConfigError> {
+        let worker_id = required_env("WORKER_ID")?;
+        let redis_consumer = optional_env("REDIS_CONSUMER", &worker_id)?;
+
         Ok(Self {
             database_url: database_url_from_env()?,
             redis_url: required_env("REDIS_URL")?,
-            worker_id: required_env("WORKER_ID")?,
+            redis_stream: optional_env("REDIS_STREAM", DEFAULT_REDIS_STREAM)?,
+            redis_group: optional_env("REDIS_GROUP", DEFAULT_REDIS_GROUP)?,
+            redis_consumer,
+            worker_id,
             allowed_raw_prefix: required_env("ALLOWED_RAW_PREFIX")?,
             output_prefix_base: required_env("OUTPUT_PREFIX_BASE")?,
             work_dir: env_path("WORK_DIR")?,
@@ -32,6 +44,25 @@ impl WorkerConfig {
             output_bucket: resolve_bucket("OUTPUT_BUCKET")?,
             job_lock_seconds: optional_positive_u64("JOB_LOCK_SECONDS", DEFAULT_JOB_LOCK_SECONDS)?,
         })
+    }
+}
+
+pub fn optional_env(name: &str, default: &str) -> Result<String, ConfigError> {
+    match env::var(name) {
+        Ok(value) => {
+            let trimmed = value.trim().to_string();
+            if trimmed.is_empty() {
+                Err(ConfigError::Empty {
+                    name: name.to_string(),
+                })
+            } else {
+                Ok(trimmed)
+            }
+        }
+        Err(env::VarError::NotPresent) => Ok(default.to_string()),
+        Err(env::VarError::NotUnicode(_)) => Err(ConfigError::NotUnicode {
+            name: name.to_string(),
+        }),
     }
 }
 
