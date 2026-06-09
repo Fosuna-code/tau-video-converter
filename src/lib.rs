@@ -7,3 +7,4 @@ pub mod redis_queue;
 pub mod repo;
 pub mod retry;
 pub mod s3_store;
+pub mod telemetry;

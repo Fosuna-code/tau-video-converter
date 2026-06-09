@@ -3,7 +3,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::process::{Command, Output};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tau_video_converter::config;
 use tau_video_converter::encoder::{self, EncoderConfig};
 use tau_video_converter::ffprobe;
@@ -17,6 +17,8 @@ use tau_video_converter::repo::{
 };
 use tau_video_converter::retry::{self, RetryDecision};
 use tau_video_converter::s3_store::{self, S3Route};
+use tau_video_converter::telemetry;
+use tracing::{error, info, warn};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(60);
@@ -57,8 +59,9 @@ fn print_help() {
 }
 
 async fn run_worker() -> ! {
+    telemetry::init_json_tracing();
     if let Err(error) = run_worker_loop().await {
-        eprintln!("[FAIL] worker: {error}");
+        error!(error = %error, stage = "worker", status = "fatal", "worker loop exited");
         std::process::exit(1);
     }
 
@@ -97,6 +100,8 @@ async fn run_worker_loop() -> Result<(), String> {
 
     let mut last_recovery = std::time::Instant::now();
 
+    info!(stage = "worker", status = "started", "worker loop running");
+
     loop {
         let messages = redis_queue
             .read_new()
@@ -118,7 +123,7 @@ async fn run_worker_loop() -> Result<(), String> {
             if let Err(error) =
                 run_recovery_scan(&repository, &mut redis_queue, &worker_config).await
             {
-                eprintln!("periodic recovery scan failed: {error}");
+                warn!(error = %error, stage = "recovery", "periodic recovery scan failed");
             }
             if let Err(error) = recover_and_process_pending_messages(
                 &repository,
@@ -128,7 +133,7 @@ async fn run_worker_loop() -> Result<(), String> {
             )
             .await
             {
-                eprintln!("periodic pending Redis recovery failed: {error}");
+                warn!(error = %error, stage = "recovery", "periodic pending Redis recovery failed");
             }
             last_recovery = std::time::Instant::now();
         }
@@ -142,13 +147,17 @@ async fn process_redis_message(
     s3_client: &aws_sdk_s3::Client,
     message: RedisStreamMessage,
 ) -> Result<(), String> {
+    let message_id_for_age = message.message_id.clone();
+
     let payload = match parse_job_payload(&message) {
         Ok(payload) => payload,
         Err(error) => {
-            eprintln!(
-                "acking invalid Redis message {}: {}",
-                message.message_id,
-                describe_payload_error(&error)
+            warn!(
+                message_id = %message.message_id,
+                stage = "payload_parse",
+                status = "invalid",
+                last_error = %describe_payload_error(&error),
+                "acking invalid Redis message"
             );
             redis_queue
                 .ack(&message.message_id)
@@ -161,9 +170,13 @@ async fn process_redis_message(
     let s3_route = match S3Route::parse(&payload.raw_s3_uri) {
         Ok(route) => route,
         Err(error) => {
-            eprintln!(
-                "acking Redis message {} with unparseable S3 URI: {error}",
-                payload.message_id
+            warn!(
+                message_id = %payload.message_id,
+                job_id = %payload.job_id,
+                stage = "s3_validate",
+                status = "unparseable_uri",
+                last_error = %error,
+                "acking Redis message with unparseable S3 URI"
             );
             redis_queue
                 .ack(&payload.message_id)
@@ -177,9 +190,14 @@ async fn process_redis_message(
         &worker_config.allowed_raw_bucket,
         &worker_config.allowed_raw_prefix,
     ) {
-        eprintln!(
-            "S3 route not allowed for job {}: bucket={}, key={}; acking without DB mutation",
-            payload.job_id, s3_route.bucket, s3_route.key
+        warn!(
+            job_id = %payload.job_id,
+            message_id = %payload.message_id,
+            stage = "s3_validate",
+            status = "route_not_allowed",
+            bucket = %s3_route.bucket,
+            key = %s3_route.key,
+            "S3 route not allowed; acking without DB mutation"
         );
         redis_queue
             .ack(&payload.message_id)
@@ -204,24 +222,38 @@ async fn process_redis_message(
 
     match claim_result {
         ClaimJobResult::Claimed(job) => {
-            eprintln!(
-                "claimed job {} from Redis message {}; proceeding to S3 download",
-                job.id, payload.message_id
+            let queue_age = telemetry::queue_age_ms(&message_id_for_age);
+            info!(
+                job_id = %job.id,
+                message_id = %payload.message_id,
+                attempt = job.attempt_count,
+                stage = "consumed",
+                status = "claimed",
+                counter = "consumed",
+                queue_age_ms = queue_age,
+                output_bucket = %job.output_bucket,
+                output_prefix = %job.output_prefix,
+                "job consumed from Redis"
             );
 
             if !s3_route.matches_db(&job.raw_bucket, &job.raw_key) {
-                eprintln!(
-                    "S3 route mismatch for job {}: redis={}/{}, db={}/{}; failing closed",
-                    job.id, s3_route.bucket, s3_route.key, job.raw_bucket, job.raw_key
+                let last_error = format!(
+                    "S3 route mismatch: redis={}/{}, db={}/{}",
+                    s3_route.bucket, s3_route.key, job.raw_bucket, job.raw_key
+                );
+                error!(
+                    job_id = %job.id,
+                    attempt = job.attempt_count,
+                    stage = "s3_validate",
+                    status = "route_mismatch",
+                    last_error = %last_error,
+                    "S3 route mismatch; failing closed"
                 );
                 repository
                     .mark_failed_terminal(
                         job.id,
                         JobErrorMetadata {
-                            message: format!(
-                                "S3 route mismatch: redis={}/{}, db={}/{}",
-                                s3_route.bucket, s3_route.key, job.raw_bucket, job.raw_key
-                            ),
+                            message: last_error.clone(),
                             code: Some("ROUTE_MISMATCH".to_string()),
                             stage: Some("s3_validate".to_string()),
                         },
@@ -233,6 +265,15 @@ async fn process_redis_message(
                             payload.message_id, job.id
                         )
                     })?;
+                info!(
+                    job_id = %job.id,
+                    attempt = job.attempt_count,
+                    stage = "s3_validate",
+                    status = "failed",
+                    counter = "failed",
+                    last_error = %last_error,
+                    "job failed terminally"
+                );
                 redis_queue
                     .ack(&payload.message_id)
                     .await
@@ -240,6 +281,7 @@ async fn process_redis_message(
                 return Ok(());
             }
 
+            let download_start = Instant::now();
             let temp_path = match s3_store::download_raw_to_temp(
                 s3_client,
                 &s3_route,
@@ -248,17 +290,40 @@ async fn process_redis_message(
             )
             .await
             {
-                Ok(path) => path,
+                Ok(path) => {
+                    info!(
+                        job_id = %job.id,
+                        attempt = job.attempt_count,
+                        stage = "s3_download",
+                        status = "downloaded",
+                        duration_ms = telemetry::duration_ms_field(&download_start.elapsed()),
+                        "S3 download complete"
+                    );
+                    path
+                }
                 Err(error) => {
-                    eprintln!("S3 download failed for job {}: {error}", job.id);
+                    let last_error = error.to_string();
+                    error!(
+                        job_id = %job.id,
+                        attempt = job.attempt_count,
+                        stage = "s3_download",
+                        status = "failed",
+                        last_error = %last_error,
+                        "S3 download failed"
+                    );
                     let error_meta = JobErrorMetadata {
-                        message: error.to_string(),
+                        message: last_error,
                         code: Some("S3_DOWNLOAD_FAILED".to_string()),
                         stage: Some("s3_download".to_string()),
                     };
                     let decision = retry::decide_retry(&job, error_meta.code.as_deref());
                     match decision {
                         RetryDecision::Permanent => {
+                            let last_error = error_meta.message.clone();
+                            let error_stage = error_meta
+                                .stage
+                                .clone()
+                                .unwrap_or_else(|| "unknown".to_string());
                             repository
                                 .mark_failed_terminal(job.id, error_meta)
                                 .await
@@ -268,6 +333,15 @@ async fn process_redis_message(
                                         job.id, payload.message_id
                                     )
                                 })?;
+                            info!(
+                                job_id = %job.id,
+                                attempt = job.attempt_count,
+                                stage = %error_stage,
+                                status = "failed",
+                                counter = "failed",
+                                last_error = %last_error,
+                                "job failed terminally"
+                            );
                         }
                         RetryDecision::Recoverable => {
                             let backoff = retry::compute_backoff_seconds(
@@ -275,6 +349,11 @@ async fn process_redis_message(
                                 worker_config.retry_base_seconds,
                                 worker_config.retry_max_seconds,
                             );
+                            let last_error = error_meta.message.clone();
+                            let error_stage = error_meta
+                                .stage
+                                .clone()
+                                .unwrap_or_else(|| "unknown".to_string());
                             repository
                                 .release_to_retry_wait(
                                     job.id,
@@ -288,6 +367,16 @@ async fn process_redis_message(
                                         job.id, payload.message_id
                                     )
                                 })?;
+                            info!(
+                                job_id = %job.id,
+                                attempt = job.attempt_count,
+                                stage = %error_stage,
+                                status = "retried",
+                                counter = "retried",
+                                backoff_seconds = backoff,
+                                last_error = %last_error,
+                                "job released to retry_wait"
+                            );
                         }
                     }
                     redis_queue
@@ -306,22 +395,33 @@ async fn process_redis_message(
             .await
             {
                 Ok(media_info) => {
-                    eprintln!(
-                        "ffprobe validated job {} raw file: duration={:?}s, video={:?}, audio={:?}",
-                        job.id,
-                        media_info.duration_seconds,
-                        media_info.video_codec,
-                        media_info.audio_codec
+                    info!(
+                        job_id = %job.id,
+                        attempt = job.attempt_count,
+                        stage = "ffprobe",
+                        status = "validated",
+                        duration_seconds = media_info.duration_seconds,
+                        video_codec = ?media_info.video_codec,
+                        audio_codec = ?media_info.audio_codec,
+                        "ffprobe validation passed"
                     );
                     media_info
                 }
                 Err(error) => {
-                    eprintln!("ffprobe validation failed for job {}: {error}", job.id);
+                    let last_error = error.to_string();
+                    error!(
+                        job_id = %job.id,
+                        attempt = job.attempt_count,
+                        stage = "ffprobe",
+                        status = "failed",
+                        last_error = %last_error,
+                        "ffprobe validation failed"
+                    );
                     repository
                         .mark_failed_terminal(
                             job.id,
                             JobErrorMetadata {
-                                message: error.to_string(),
+                                message: last_error.clone(),
                                 code: Some("FFPROBE_VALIDATION_FAILED".to_string()),
                                 stage: Some("ffprobe".to_string()),
                             },
@@ -333,6 +433,15 @@ async fn process_redis_message(
                                 payload.message_id, job.id
                             )
                         })?;
+                    info!(
+                        job_id = %job.id,
+                        attempt = job.attempt_count,
+                        stage = "ffprobe",
+                        status = "failed",
+                        counter = "failed",
+                        last_error = %last_error,
+                        "job failed terminally"
+                    );
                     redis_queue
                         .ack(&payload.message_id)
                         .await
@@ -346,14 +455,22 @@ async fn process_redis_message(
                 match hls::create_package_dir_async(&worker_config.work_dir, job.id).await {
                     Ok(dir) => dir,
                     Err(error) => {
-                        eprintln!("failed to create package dir for job {}: {error}", job.id);
+                        let last_error = error.to_string();
+                        error!(
+                            job_id = %job.id,
+                            attempt = job.attempt_count,
+                            stage = "hls_package",
+                            status = "failed",
+                            last_error = %last_error,
+                            "failed to create package dir"
+                        );
                         return release_job_to_retry_wait_and_ack(
                             repository,
                             redis_queue,
                             job.id,
                             &payload.message_id,
                             JobErrorMetadata {
-                                message: error.to_string(),
+                                message: last_error,
                                 code: Some("PACKAGE_DIR_FAILED".to_string()),
                                 stage: Some("hls_package".to_string()),
                             },
@@ -365,17 +482,27 @@ async fn process_redis_message(
                     }
                 };
 
+            let h264_start = Instant::now();
             if let Err(error) =
                 encoder::encode_h264_hls(&encoder_config, &temp_path, &package_dir).await
             {
-                eprintln!("H264 HLS encode failed for job {}: {error}", job.id);
+                let last_error = error.to_string();
+                error!(
+                    job_id = %job.id,
+                    attempt = job.attempt_count,
+                    stage = "hls_encode",
+                    status = "failed",
+                    codec = "h264",
+                    last_error = %last_error,
+                    "H264 HLS encode failed"
+                );
                 return release_job_to_retry_wait_and_ack(
                     repository,
                     redis_queue,
                     job.id,
                     &payload.message_id,
                     JobErrorMetadata {
-                        message: error.to_string(),
+                        message: last_error,
                         code: Some("H264_ENCODE_FAILED".to_string()),
                         stage: Some("hls_encode".to_string()),
                     },
@@ -385,18 +512,38 @@ async fn process_redis_message(
                 )
                 .await;
             }
+            info!(
+                job_id = %job.id,
+                attempt = job.attempt_count,
+                stage = "encoded",
+                status = "encoded",
+                counter = "encoded",
+                codec = "h264",
+                duration_ms = telemetry::duration_ms_field(&h264_start.elapsed()),
+                "H264 HLS encode complete"
+            );
 
+            let av1_start = Instant::now();
             if let Err(error) =
                 encoder::encode_av1_hls(&encoder_config, &temp_path, &package_dir).await
             {
-                eprintln!("AV1 HLS encode failed for job {}: {error}", job.id);
+                let last_error = error.to_string();
+                error!(
+                    job_id = %job.id,
+                    attempt = job.attempt_count,
+                    stage = "hls_encode",
+                    status = "failed",
+                    codec = "av1",
+                    last_error = %last_error,
+                    "AV1 HLS encode failed"
+                );
                 return release_job_to_retry_wait_and_ack(
                     repository,
                     redis_queue,
                     job.id,
                     &payload.message_id,
                     JobErrorMetadata {
-                        message: error.to_string(),
+                        message: last_error,
                         code: Some("AV1_ENCODE_FAILED".to_string()),
                         stage: Some("hls_encode".to_string()),
                     },
@@ -406,12 +553,28 @@ async fn process_redis_message(
                 )
                 .await;
             }
+            info!(
+                job_id = %job.id,
+                attempt = job.attempt_count,
+                stage = "encoded",
+                status = "encoded",
+                counter = "encoded",
+                codec = "av1",
+                duration_ms = telemetry::duration_ms_field(&av1_start.elapsed()),
+                "AV1 HLS encode complete"
+            );
 
             let h264_playlist = package_dir.join("h264/index.m3u8");
             if let Err(error) = hls::validate_playlist(&h264_playlist, "h264") {
-                eprintln!(
-                    "H264 playlist validation failed for job {}: {error}",
-                    job.id
+                let last_error = error.to_string();
+                error!(
+                    job_id = %job.id,
+                    attempt = job.attempt_count,
+                    stage = "hls_validate",
+                    status = "failed",
+                    variant = "h264",
+                    last_error = %last_error,
+                    "H264 playlist validation failed"
                 );
                 return release_job_to_retry_wait_and_ack(
                     repository,
@@ -419,7 +582,7 @@ async fn process_redis_message(
                     job.id,
                     &payload.message_id,
                     JobErrorMetadata {
-                        message: error.to_string(),
+                        message: last_error,
                         code: Some("H264_PLAYLIST_INVALID".to_string()),
                         stage: Some("hls_validate".to_string()),
                     },
@@ -432,14 +595,23 @@ async fn process_redis_message(
 
             let av1_playlist = package_dir.join("av1/index.m3u8");
             if let Err(error) = hls::validate_playlist(&av1_playlist, "av1") {
-                eprintln!("AV1 playlist validation failed for job {}: {error}", job.id);
+                let last_error = error.to_string();
+                error!(
+                    job_id = %job.id,
+                    attempt = job.attempt_count,
+                    stage = "hls_validate",
+                    status = "failed",
+                    variant = "av1",
+                    last_error = %last_error,
+                    "AV1 playlist validation failed"
+                );
                 return release_job_to_retry_wait_and_ack(
                     repository,
                     redis_queue,
                     job.id,
                     &payload.message_id,
                     JobErrorMetadata {
-                        message: error.to_string(),
+                        message: last_error,
                         code: Some("AV1_PLAYLIST_INVALID".to_string()),
                         stage: Some("hls_validate".to_string()),
                     },
@@ -460,14 +632,22 @@ async fn process_redis_message(
             );
 
             if let Err(error) = hls::write_master_playlist(&package_dir, &master_content).await {
-                eprintln!("master playlist write failed for job {}: {error}", job.id);
+                let last_error = error.to_string();
+                error!(
+                    job_id = %job.id,
+                    attempt = job.attempt_count,
+                    stage = "hls_package",
+                    status = "failed",
+                    last_error = %last_error,
+                    "master playlist write failed"
+                );
                 return release_job_to_retry_wait_and_ack(
                     repository,
                     redis_queue,
                     job.id,
                     &payload.message_id,
                     JobErrorMetadata {
-                        message: error.to_string(),
+                        message: last_error,
                         code: Some("MASTER_PLAYLIST_FAILED".to_string()),
                         stage: Some("hls_package".to_string()),
                     },
@@ -478,12 +658,15 @@ async fn process_redis_message(
                 .await;
             }
 
-            eprintln!(
-                "M4 complete for job {}; HLS package ready at {}, proceeding to M5 upload",
-                job.id,
-                package_dir.display()
+            info!(
+                job_id = %job.id,
+                attempt = job.attempt_count,
+                stage = "hls_package",
+                status = "complete",
+                "HLS package complete"
             );
 
+            let upload_start = Instant::now();
             let uploaded_keys = match s3_store::upload_hls_package(
                 s3_client,
                 &job.output_bucket,
@@ -493,24 +676,39 @@ async fn process_redis_message(
             .await
             {
                 Ok(keys) => {
-                    eprintln!(
-                        "uploaded {} HLS objects for job {} to s3://{}/{}",
-                        keys.len(),
-                        job.id,
-                        job.output_bucket,
-                        job.output_prefix
+                    info!(
+                        job_id = %job.id,
+                        attempt = job.attempt_count,
+                        stage = "uploaded",
+                        status = "uploaded",
+                        counter = "uploaded",
+                        object_count = keys.len(),
+                        output_bucket = %job.output_bucket,
+                        output_prefix = %job.output_prefix,
+                        duration_ms = telemetry::duration_ms_field(&upload_start.elapsed()),
+                        "HLS upload complete"
                     );
                     keys
                 }
                 Err(error) => {
-                    eprintln!("S3 upload failed for job {}: {error}", job.id);
+                    let last_error = error.to_string();
+                    error!(
+                        job_id = %job.id,
+                        attempt = job.attempt_count,
+                        stage = "s3_upload",
+                        status = "failed",
+                        output_bucket = %job.output_bucket,
+                        output_prefix = %job.output_prefix,
+                        last_error = %last_error,
+                        "S3 upload failed"
+                    );
                     return release_job_to_retry_wait_and_ack(
                         repository,
                         redis_queue,
                         job.id,
                         &payload.message_id,
                         JobErrorMetadata {
-                            message: error.to_string(),
+                            message: last_error,
                             code: Some("S3_UPLOAD_FAILED".to_string()),
                             stage: Some("s3_upload".to_string()),
                         },
@@ -526,14 +724,24 @@ async fn process_redis_message(
                 s3_store::verify_uploaded_objects(s3_client, &job.output_bucket, &job.output_prefix)
                     .await
             {
-                eprintln!("S3 verification failed for job {}: {error}", job.id);
+                let last_error = error.to_string();
+                error!(
+                    job_id = %job.id,
+                    attempt = job.attempt_count,
+                    stage = "s3_verify",
+                    status = "failed",
+                    output_bucket = %job.output_bucket,
+                    output_prefix = %job.output_prefix,
+                    last_error = %last_error,
+                    "S3 verification failed"
+                );
                 return release_job_to_retry_wait_and_ack(
                     repository,
                     redis_queue,
                     job.id,
                     &payload.message_id,
                     JobErrorMetadata {
-                        message: error.to_string(),
+                        message: last_error,
                         code: Some("S3_VERIFICATION_FAILED".to_string()),
                         stage: Some("s3_verify".to_string()),
                     },
@@ -544,7 +752,13 @@ async fn process_redis_message(
                 .await;
             }
 
-            eprintln!("S3 verification passed for job {}", job.id);
+            info!(
+                job_id = %job.id,
+                attempt = job.attempt_count,
+                stage = "s3_verify",
+                status = "passed",
+                "S3 verification passed"
+            );
 
             let hls_master_key =
                 s3_store::build_s3_key_from_relative(&job.output_prefix, "master.m3u8");
@@ -618,9 +832,16 @@ async fn process_redis_message(
 
             match repository.mark_completed(job.id, completion_metadata).await {
                 Ok(Some(completed_job)) => {
-                    eprintln!(
-                        "job {} marked completed with {} HLS objects",
-                        completed_job.id, completed_job.hls_object_count
+                    info!(
+                        job_id = %completed_job.id,
+                        attempt = completed_job.attempt_count,
+                        stage = "finalized",
+                        status = "completed",
+                        counter = "finalized",
+                        object_count = completed_job.hls_object_count,
+                        output_bucket = %completed_job.output_bucket,
+                        output_prefix = %completed_job.output_prefix,
+                        "job finalized successfully"
                     );
                     redis_queue
                         .ack(&payload.message_id)
@@ -628,9 +849,13 @@ async fn process_redis_message(
                         .map_err(|error| error.to_string())?;
                 }
                 Ok(None) => {
-                    eprintln!(
-                        "mark_completed returned no rows for job {} after successful upload; NOT XACKing Redis",
-                        job.id
+                    error!(
+                        job_id = %job.id,
+                        attempt = job.attempt_count,
+                        stage = "finalize",
+                        status = "error",
+                        last_error = "mark_completed returned no rows after successful upload",
+                        "database completion did not advance job"
                     );
                     return Err(format!(
                         "database completion did not advance job {} after S3 upload",
@@ -638,9 +863,13 @@ async fn process_redis_message(
                     ));
                 }
                 Err(error) => {
-                    eprintln!(
-                        "database failed to mark job {} completed after successful upload: {error}; NOT XACKing Redis",
-                        job.id
+                    error!(
+                        job_id = %job.id,
+                        attempt = job.attempt_count,
+                        stage = "finalize",
+                        status = "error",
+                        last_error = %error,
+                        "database failed to mark job completed"
                     );
                     return Err(format!(
                         "database completion failed for job {} after S3 upload: {error}",
@@ -650,9 +879,13 @@ async fn process_redis_message(
             }
         }
         ClaimJobResult::AlreadyTerminal(job) => {
-            eprintln!(
-                "acking Redis message {} for terminal job {} status {}",
-                payload.message_id, job.id, job.status
+            info!(
+                job_id = %job.id,
+                message_id = %payload.message_id,
+                stage = "claim",
+                status = "already_terminal",
+                job_status = %job.status,
+                "acking Redis message for terminal job"
             );
             redis_queue
                 .ack(&payload.message_id)
@@ -660,9 +893,12 @@ async fn process_redis_message(
                 .map_err(|error| error.to_string())?;
         }
         ClaimJobResult::NotReady(not_ready) if should_ack_not_ready(&not_ready) => {
-            eprintln!(
-                "acking Redis message {} for non-retryable claim result: {:?}",
-                payload.message_id, not_ready.reason
+            info!(
+                message_id = %payload.message_id,
+                stage = "claim",
+                status = "not_ready_ack",
+                reason = ?not_ready.reason,
+                "acking Redis message for non-retryable claim result"
             );
             redis_queue
                 .ack(&payload.message_id)
@@ -670,9 +906,12 @@ async fn process_redis_message(
                 .map_err(|error| error.to_string())?;
         }
         ClaimJobResult::NotReady(not_ready) => {
-            eprintln!(
-                "leaving Redis message {} pending for retryable claim result: {:?}",
-                payload.message_id, not_ready.reason
+            info!(
+                message_id = %payload.message_id,
+                stage = "claim",
+                status = "pending",
+                reason = ?not_ready.reason,
+                "leaving Redis message pending for retryable claim result"
             );
         }
     }
@@ -694,9 +933,11 @@ async fn run_recovery_scan(
         .map_err(|error| format!("stale lock recovery failed: {error}"))?;
 
     if !stale_recovered.is_empty() {
-        eprintln!(
-            "recovered {} stale processing lock(s)",
-            stale_recovered.len()
+        info!(
+            count = stale_recovered.len(),
+            stage = "recovery",
+            status = "stale_locks_recovered",
+            "recovered stale processing lock(s)"
         );
     }
 
@@ -717,9 +958,12 @@ async fn run_recovery_scan(
                     job.id
                 )
             })?;
-        eprintln!(
-            "enqueued retry Redis message {} for due job {}",
-            message_id, job.id
+        info!(
+            job_id = %job.id,
+            message_id = %message_id,
+            stage = "retried",
+            status = "requeued",
+            "enqueued retry Redis message for due job"
         );
 
         if repository
@@ -738,7 +982,12 @@ async fn run_recovery_scan(
     }
 
     if requeued_count > 0 {
-        eprintln!("requeued {requeued_count} due retry_wait job(s)");
+        info!(
+            count = requeued_count,
+            stage = "recovery",
+            status = "retry_wait_requeued",
+            "requeued due retry_wait job(s)"
+        );
     }
 
     Ok(())
@@ -755,9 +1004,11 @@ async fn recover_and_process_pending_messages(
         .await
         .map_err(|error| error.to_string())?;
     if !pending_messages.is_empty() {
-        eprintln!(
-            "recovered {} pending Redis message(s)",
-            pending_messages.len()
+        info!(
+            count = pending_messages.len(),
+            stage = "recovery",
+            status = "pending_recovered",
+            "recovered pending Redis message(s)"
         );
     }
 
@@ -783,6 +1034,8 @@ async fn release_job_to_retry_wait_and_ack(
 
     match decision {
         RetryDecision::Permanent => {
+            let last_error = error.message.clone();
+            let error_stage = error.stage.clone().unwrap_or_else(|| "unknown".to_string());
             repository
                 .mark_failed_terminal(job_id, error)
                 .await
@@ -791,6 +1044,15 @@ async fn release_job_to_retry_wait_and_ack(
                         "database failed to mark job {job_id} failed for Redis message {message_id} before XACK: {error}"
                     )
                 })?;
+            info!(
+                job_id = %job_id,
+                attempt = attempt_count,
+                stage = %error_stage,
+                status = "failed",
+                counter = "failed",
+                last_error = %last_error,
+                "job failed terminally"
+            );
         }
         RetryDecision::Recoverable => {
             let backoff = retry::compute_backoff_seconds(
@@ -798,6 +1060,8 @@ async fn release_job_to_retry_wait_and_ack(
                 worker_config.retry_base_seconds,
                 worker_config.retry_max_seconds,
             );
+            let last_error = error.message.clone();
+            let error_stage = error.stage.clone().unwrap_or_else(|| "unknown".to_string());
             repository
                 .release_to_retry_wait(
                     job_id,
@@ -810,6 +1074,16 @@ async fn release_job_to_retry_wait_and_ack(
                         "database failed to release job {job_id} to retry_wait for Redis message {message_id} before XACK: {error}"
                     )
                 })?;
+            info!(
+                job_id = %job_id,
+                attempt = attempt_count,
+                stage = %error_stage,
+                status = "retried",
+                counter = "retried",
+                backoff_seconds = backoff,
+                last_error = %last_error,
+                "job released to retry_wait"
+            );
         }
     }
 
