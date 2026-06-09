@@ -15,9 +15,11 @@ use tau_video_converter::repo::{
     ClaimJobResult, ClaimNotReady, ClaimNotReadyReason, HlsCompletionMetadata, JobErrorMetadata,
     VideoJobRepository,
 };
+use tau_video_converter::retry::{self, RetryDecision};
 use tau_video_converter::s3_store::{self, S3Route};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const RECOVERY_INTERVAL: Duration = Duration::from_secs(60);
 
 #[tokio::main]
 async fn main() {
@@ -88,27 +90,12 @@ async fn run_worker_loop() -> Result<(), String> {
         .await
         .map_err(|error| error.to_string())?;
 
-    let pending_messages = redis_queue
-        .recover_pending()
-        .await
-        .map_err(|error| error.to_string())?;
-    if !pending_messages.is_empty() {
-        eprintln!(
-            "recovered {} pending Redis message(s)",
-            pending_messages.len()
-        );
-    }
+    run_recovery_scan(&repository, &mut redis_queue, &worker_config).await?;
 
-    for message in pending_messages {
-        process_redis_message(
-            &repository,
-            &mut redis_queue,
-            &worker_config,
-            &s3_client,
-            message,
-        )
+    recover_and_process_pending_messages(&repository, &mut redis_queue, &worker_config, &s3_client)
         .await?;
-    }
+
+    let mut last_recovery = std::time::Instant::now();
 
     loop {
         let messages = redis_queue
@@ -125,6 +112,25 @@ async fn run_worker_loop() -> Result<(), String> {
                 message,
             )
             .await?;
+        }
+
+        if last_recovery.elapsed() >= RECOVERY_INTERVAL {
+            if let Err(error) =
+                run_recovery_scan(&repository, &mut redis_queue, &worker_config).await
+            {
+                eprintln!("periodic recovery scan failed: {error}");
+            }
+            if let Err(error) = recover_and_process_pending_messages(
+                &repository,
+                &mut redis_queue,
+                &worker_config,
+                &s3_client,
+            )
+            .await
+            {
+                eprintln!("periodic pending Redis recovery failed: {error}");
+            }
+            last_recovery = std::time::Instant::now();
         }
     }
 }
@@ -245,23 +251,45 @@ async fn process_redis_message(
                 Ok(path) => path,
                 Err(error) => {
                     eprintln!("S3 download failed for job {}: {error}", job.id);
-                    repository
-                        .release_to_retry_wait(
-                            job.id,
-                            chrono::Utc::now() + chrono::Duration::seconds(60),
-                            JobErrorMetadata {
-                                message: error.to_string(),
-                                code: Some("S3_DOWNLOAD_FAILED".to_string()),
-                                stage: Some("s3_download".to_string()),
-                            },
-                        )
-                        .await
-                        .map_err(|error| {
-                            format!(
-                                "database failed to release job {} to retry_wait for Redis message {} before XACK: {error}",
-                                job.id, payload.message_id
-                            )
-                        })?;
+                    let error_meta = JobErrorMetadata {
+                        message: error.to_string(),
+                        code: Some("S3_DOWNLOAD_FAILED".to_string()),
+                        stage: Some("s3_download".to_string()),
+                    };
+                    let decision = retry::decide_retry(&job, error_meta.code.as_deref());
+                    match decision {
+                        RetryDecision::Permanent => {
+                            repository
+                                .mark_failed_terminal(job.id, error_meta)
+                                .await
+                                .map_err(|error| {
+                                    format!(
+                                        "database failed to mark job {} failed for Redis message {} before XACK: {error}",
+                                        job.id, payload.message_id
+                                    )
+                                })?;
+                        }
+                        RetryDecision::Recoverable => {
+                            let backoff = retry::compute_backoff_seconds(
+                                job.attempt_count,
+                                worker_config.retry_base_seconds,
+                                worker_config.retry_max_seconds,
+                            );
+                            repository
+                                .release_to_retry_wait(
+                                    job.id,
+                                    chrono::Utc::now() + chrono::Duration::seconds(backoff as i64),
+                                    error_meta,
+                                )
+                                .await
+                                .map_err(|error| {
+                                    format!(
+                                        "database failed to release job {} to retry_wait for Redis message {} before XACK: {error}",
+                                        job.id, payload.message_id
+                                    )
+                                })?;
+                        }
+                    }
                     redis_queue
                         .ack(&payload.message_id)
                         .await
@@ -329,6 +357,9 @@ async fn process_redis_message(
                                 code: Some("PACKAGE_DIR_FAILED".to_string()),
                                 stage: Some("hls_package".to_string()),
                             },
+                            worker_config,
+                            job.attempt_count,
+                            job.max_attempts,
                         )
                         .await;
                     }
@@ -348,6 +379,9 @@ async fn process_redis_message(
                         code: Some("H264_ENCODE_FAILED".to_string()),
                         stage: Some("hls_encode".to_string()),
                     },
+                    worker_config,
+                    job.attempt_count,
+                    job.max_attempts,
                 )
                 .await;
             }
@@ -366,6 +400,9 @@ async fn process_redis_message(
                         code: Some("AV1_ENCODE_FAILED".to_string()),
                         stage: Some("hls_encode".to_string()),
                     },
+                    worker_config,
+                    job.attempt_count,
+                    job.max_attempts,
                 )
                 .await;
             }
@@ -386,6 +423,9 @@ async fn process_redis_message(
                         code: Some("H264_PLAYLIST_INVALID".to_string()),
                         stage: Some("hls_validate".to_string()),
                     },
+                    worker_config,
+                    job.attempt_count,
+                    job.max_attempts,
                 )
                 .await;
             }
@@ -403,6 +443,9 @@ async fn process_redis_message(
                         code: Some("AV1_PLAYLIST_INVALID".to_string()),
                         stage: Some("hls_validate".to_string()),
                     },
+                    worker_config,
+                    job.attempt_count,
+                    job.max_attempts,
                 )
                 .await;
             }
@@ -428,6 +471,9 @@ async fn process_redis_message(
                         code: Some("MASTER_PLAYLIST_FAILED".to_string()),
                         stage: Some("hls_package".to_string()),
                     },
+                    worker_config,
+                    job.attempt_count,
+                    job.max_attempts,
                 )
                 .await;
             }
@@ -468,6 +514,9 @@ async fn process_redis_message(
                             code: Some("S3_UPLOAD_FAILED".to_string()),
                             stage: Some("s3_upload".to_string()),
                         },
+                        worker_config,
+                        job.attempt_count,
+                        job.max_attempts,
                     )
                     .await;
                 }
@@ -488,6 +537,9 @@ async fn process_redis_message(
                         code: Some("S3_VERIFICATION_FAILED".to_string()),
                         stage: Some("s3_verify".to_string()),
                     },
+                    worker_config,
+                    job.attempt_count,
+                    job.max_attempts,
                 )
                 .await;
             }
@@ -628,25 +680,138 @@ async fn process_redis_message(
     Ok(())
 }
 
+async fn run_recovery_scan(
+    repository: &VideoJobRepository,
+    redis_queue: &mut RedisQueue,
+    worker_config: &config::WorkerConfig,
+) -> Result<(), String> {
+    let stale_recovered = repository
+        .recover_stale_processing_locks(
+            worker_config.retry_base_seconds,
+            worker_config.retry_max_seconds,
+        )
+        .await
+        .map_err(|error| format!("stale lock recovery failed: {error}"))?;
+
+    if !stale_recovered.is_empty() {
+        eprintln!(
+            "recovered {} stale processing lock(s)",
+            stale_recovered.len()
+        );
+    }
+
+    let due_retry_jobs = repository
+        .fetch_due_retry_wait_jobs()
+        .await
+        .map_err(|error| format!("due retry fetch failed: {error}"))?;
+
+    let mut requeued_count = 0usize;
+    for job in &due_retry_jobs {
+        let raw_s3_uri = format!("s3://{}/{}", job.raw_bucket, job.raw_key);
+        let message_id = redis_queue
+            .enqueue_job(job.id, &raw_s3_uri)
+            .await
+            .map_err(|error| {
+                format!(
+                    "failed to enqueue retry Redis message for job {} after DB requeue: {error}",
+                    job.id
+                )
+            })?;
+        eprintln!(
+            "enqueued retry Redis message {} for due job {}",
+            message_id, job.id
+        );
+
+        if repository
+            .mark_retry_wait_job_requeued(job.id)
+            .await
+            .map_err(|error| {
+                format!(
+                    "failed to mark due retry job {} queued after Redis enqueue: {error}",
+                    job.id
+                )
+            })?
+            .is_some()
+        {
+            requeued_count += 1;
+        }
+    }
+
+    if requeued_count > 0 {
+        eprintln!("requeued {requeued_count} due retry_wait job(s)");
+    }
+
+    Ok(())
+}
+
+async fn recover_and_process_pending_messages(
+    repository: &VideoJobRepository,
+    redis_queue: &mut RedisQueue,
+    worker_config: &config::WorkerConfig,
+    s3_client: &aws_sdk_s3::Client,
+) -> Result<(), String> {
+    let pending_messages = redis_queue
+        .recover_pending()
+        .await
+        .map_err(|error| error.to_string())?;
+    if !pending_messages.is_empty() {
+        eprintln!(
+            "recovered {} pending Redis message(s)",
+            pending_messages.len()
+        );
+    }
+
+    for message in pending_messages {
+        process_redis_message(repository, redis_queue, worker_config, s3_client, message).await?;
+    }
+
+    Ok(())
+}
+
 async fn release_job_to_retry_wait_and_ack(
     repository: &VideoJobRepository,
     redis_queue: &mut RedisQueue,
     job_id: uuid::Uuid,
     message_id: &str,
     error: JobErrorMetadata,
+    worker_config: &config::WorkerConfig,
+    attempt_count: i32,
+    max_attempts: i32,
 ) -> Result<(), String> {
-    repository
-        .release_to_retry_wait(
-            job_id,
-            chrono::Utc::now() + chrono::Duration::seconds(60),
-            error,
-        )
-        .await
-        .map_err(|error| {
-            format!(
-                "database failed to release job {job_id} to retry_wait for Redis message {message_id} before XACK: {error}"
-            )
-        })?;
+    let decision =
+        retry::decide_retry_for_attempt(attempt_count, max_attempts, error.code.as_deref());
+
+    match decision {
+        RetryDecision::Permanent => {
+            repository
+                .mark_failed_terminal(job_id, error)
+                .await
+                .map_err(|error| {
+                    format!(
+                        "database failed to mark job {job_id} failed for Redis message {message_id} before XACK: {error}"
+                    )
+                })?;
+        }
+        RetryDecision::Recoverable => {
+            let backoff = retry::compute_backoff_seconds(
+                attempt_count,
+                worker_config.retry_base_seconds,
+                worker_config.retry_max_seconds,
+            );
+            repository
+                .release_to_retry_wait(
+                    job_id,
+                    chrono::Utc::now() + chrono::Duration::seconds(backoff as i64),
+                    error,
+                )
+                .await
+                .map_err(|error| {
+                    format!(
+                        "database failed to release job {job_id} to retry_wait for Redis message {message_id} before XACK: {error}"
+                    )
+                })?;
+        }
+    }
 
     redis_queue
         .ack(message_id)
@@ -804,6 +969,18 @@ fn check_required_env() -> Result<(), String> {
                 config::optional_positive_u64(
                     "MAX_FFMPEG_ERROR_BYTES",
                     config::DEFAULT_MAX_FFMPEG_ERROR_BYTES,
+                )
+            })
+            .and_then(|_| {
+                config::optional_positive_u64(
+                    "RETRY_BASE_SECONDS",
+                    config::DEFAULT_RETRY_BASE_SECONDS,
+                )
+            })
+            .and_then(|_| {
+                config::optional_positive_u64(
+                    "RETRY_MAX_SECONDS",
+                    config::DEFAULT_RETRY_MAX_SECONDS,
                 )
             })
             .map(|_| ())

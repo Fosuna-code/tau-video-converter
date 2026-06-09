@@ -17,6 +17,8 @@ pub const DEFAULT_AV1_PRESET: u32 = 8;
 pub const DEFAULT_HLS_SEGMENT_SECONDS: u32 = 6;
 pub const DEFAULT_HLS_SEGMENT_TYPE: &str = "fmp4";
 pub const DEFAULT_AUDIO_BITRATE: &str = "128k";
+pub const DEFAULT_RETRY_BASE_SECONDS: u64 = 60;
+pub const DEFAULT_RETRY_MAX_SECONDS: u64 = 3600;
 
 #[derive(Debug, Clone)]
 pub struct WorkerConfig {
@@ -44,6 +46,8 @@ pub struct WorkerConfig {
     pub hls_segment_seconds: u32,
     pub hls_segment_type: String,
     pub audio_bitrate: String,
+    pub retry_base_seconds: u64,
+    pub retry_max_seconds: u64,
 }
 
 impl WorkerConfig {
@@ -82,6 +86,14 @@ impl WorkerConfig {
             )?,
             hls_segment_type: optional_env("HLS_SEGMENT_TYPE", DEFAULT_HLS_SEGMENT_TYPE)?,
             audio_bitrate: optional_env("AUDIO_BITRATE", DEFAULT_AUDIO_BITRATE)?,
+            retry_base_seconds: optional_positive_u64(
+                "RETRY_BASE_SECONDS",
+                DEFAULT_RETRY_BASE_SECONDS,
+            )?,
+            retry_max_seconds: optional_positive_u64(
+                "RETRY_MAX_SECONDS",
+                DEFAULT_RETRY_MAX_SECONDS,
+            )?,
         })
     }
 }

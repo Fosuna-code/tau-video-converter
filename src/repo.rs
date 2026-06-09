@@ -1,4 +1,5 @@
 use crate::errors::RepositoryError;
+use crate::retry::{self, RetryDecision};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -308,6 +309,126 @@ impl VideoJobRepository {
 
         Ok(job)
     }
+
+    pub async fn recover_stale_processing_locks(
+        &self,
+        retry_base_seconds: u64,
+        retry_max_seconds: u64,
+    ) -> Result<Vec<VideoJob>, RepositoryError> {
+        let stale_jobs = sqlx::query_as::<_, VideoJob>(
+            r#"
+            select * from video_jobs
+            where status = 'processing'
+              and locked_until is not null
+              and locked_until <= now()
+            order by created_at
+            limit 100
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut recovered = Vec::new();
+
+        for job in stale_jobs {
+            let error = JobErrorMetadata {
+                message: "processing lock expired; worker did not complete before lock expiry"
+                    .to_string(),
+                code: Some("LOCK_EXPIRED".to_string()),
+                stage: Some("recovery".to_string()),
+            };
+
+            let decision = retry::decide_retry(&job, error.code.as_deref());
+            match decision {
+                RetryDecision::Recoverable => {
+                    let backoff = retry::compute_backoff_seconds(
+                        job.attempt_count,
+                        retry_base_seconds,
+                        retry_max_seconds,
+                    );
+                    let retry_after = Utc::now() + chrono::Duration::seconds(backoff as i64);
+                    if let Some(recovered_job) = self
+                        .release_to_retry_wait(job.id, retry_after, error)
+                        .await?
+                    {
+                        recovered.push(recovered_job);
+                    }
+                }
+                RetryDecision::Permanent => {
+                    if let Some(failed_job) = self.mark_failed_terminal(job.id, error).await? {
+                        recovered.push(failed_job);
+                    }
+                }
+            }
+        }
+
+        Ok(recovered)
+    }
+
+    pub async fn fetch_due_retry_wait_jobs(&self) -> Result<Vec<VideoJob>, RepositoryError> {
+        let jobs = sqlx::query_as::<_, VideoJob>(
+            r#"
+            select * from video_jobs
+            where status = 'retry_wait'
+              and retry_after is not null
+              and retry_after <= now()
+              and attempt_count < max_attempts
+            order by retry_after
+            limit 100
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(jobs)
+    }
+
+    pub async fn mark_retry_wait_job_requeued(
+        &self,
+        job_id: Uuid,
+    ) -> Result<Option<VideoJob>, RepositoryError> {
+        let job = sqlx::query_as::<_, VideoJob>(
+            r#"
+            update video_jobs
+            set status = 'queued',
+                retry_after = null,
+                updated_at = now()
+            where id = $1
+              and status = 'retry_wait'
+              and retry_after is not null
+              and retry_after <= now()
+              and attempt_count < max_attempts
+            returning *
+            "#,
+        )
+        .bind(job_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(job)
+    }
+
+    pub async fn fetch_terminal_job_ids(
+        &self,
+        job_ids: &[Uuid],
+    ) -> Result<Vec<VideoJob>, RepositoryError> {
+        if job_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let jobs = sqlx::query_as::<_, VideoJob>(
+            r#"
+            select * from video_jobs
+            where id = any($1)
+              and status in ('completed', 'failed', 'cancelled')
+            "#,
+        )
+        .bind(job_ids)
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(jobs)
+    }
 }
 
 fn is_terminal_status(status: &str) -> bool {
@@ -539,5 +660,223 @@ mod tests {
         assert!(job
             .locked_until
             .is_some_and(|locked_until| locked_until > Utc::now()));
+    }
+
+    async fn insert_processing_job_with_expired_lock(
+        repository: &VideoJobRepository,
+        id: Uuid,
+        attempt_count: i32,
+        max_attempts: i32,
+    ) -> VideoJob {
+        sqlx::query_as::<_, VideoJob>(
+            r#"
+            insert into video_jobs (
+                id,
+                status,
+                raw_bucket,
+                raw_key,
+                output_bucket,
+                output_prefix,
+                attempt_count,
+                max_attempts,
+                locked_by,
+                locked_until
+            )
+            values ($1, 'processing', 'raw-bucket', 'raw/key.mp4', 'output-bucket', $2, $3, $4, 'worker-a', now() - interval '1 hour')
+            returning *
+            "#,
+        )
+        .bind(id)
+        .bind(format!("hls/{id}/"))
+        .bind(attempt_count)
+        .bind(max_attempts)
+        .fetch_one(&repository.pool)
+        .await
+        .expect("insert processing job with expired lock")
+    }
+
+    #[tokio::test]
+    async fn recovers_stale_processing_lock_to_retry_wait() {
+        let Some(repository) = repository_or_skip().await else {
+            return;
+        };
+        let job_id = Uuid::new_v4();
+        insert_processing_job_with_expired_lock(&repository, job_id, 1, 3).await;
+
+        let recovered = repository
+            .recover_stale_processing_locks(60, 3600)
+            .await
+            .expect("recover stale locks");
+
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].id, job_id);
+        assert_eq!(recovered[0].status, STATUS_RETRY_WAIT);
+        assert!(recovered[0].locked_by.is_none());
+        assert!(recovered[0].locked_until.is_none());
+        assert!(recovered[0].retry_after.is_some());
+    }
+
+    #[tokio::test]
+    async fn recovers_stale_processing_lock_to_failed_when_budget_exhausted() {
+        let Some(repository) = repository_or_skip().await else {
+            return;
+        };
+        let job_id = Uuid::new_v4();
+        insert_processing_job_with_expired_lock(&repository, job_id, 3, 3).await;
+
+        let recovered = repository
+            .recover_stale_processing_locks(60, 3600)
+            .await
+            .expect("recover stale locks");
+
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].id, job_id);
+        assert_eq!(recovered[0].status, STATUS_FAILED);
+    }
+
+    #[tokio::test]
+    async fn does_not_recover_active_processing_lock() {
+        let Some(repository) = repository_or_skip().await else {
+            return;
+        };
+        let job_id = Uuid::new_v4();
+        insert_job(&repository, job_id, STATUS_QUEUED, 0, 3, None).await;
+        repository
+            .claim_job(job_id, "worker-a", 7200)
+            .await
+            .expect("claim job with long lock");
+
+        let recovered = repository
+            .recover_stale_processing_locks(60, 3600)
+            .await
+            .expect("recover stale locks");
+
+        assert!(recovered.is_empty());
+    }
+
+    #[tokio::test]
+    async fn fetches_and_marks_due_retry_wait_jobs_requeued() {
+        let Some(repository) = repository_or_skip().await else {
+            return;
+        };
+        let job_id = Uuid::new_v4();
+        insert_job(
+            &repository,
+            job_id,
+            STATUS_RETRY_WAIT,
+            1,
+            3,
+            Some(Utc::now() - Duration::minutes(5)),
+        )
+        .await;
+
+        let due = repository
+            .fetch_due_retry_wait_jobs()
+            .await
+            .expect("fetch due retry jobs");
+
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, job_id);
+
+        let requeued = repository
+            .mark_retry_wait_job_requeued(job_id)
+            .await
+            .expect("mark due retry job queued")
+            .expect("due job updated");
+
+        assert_eq!(requeued.id, job_id);
+        assert_eq!(requeued.status, STATUS_QUEUED);
+        assert!(requeued.retry_after.is_none());
+    }
+
+    #[tokio::test]
+    async fn does_not_fetch_or_mark_future_retry_wait_jobs() {
+        let Some(repository) = repository_or_skip().await else {
+            return;
+        };
+        let job_id = Uuid::new_v4();
+        insert_job(
+            &repository,
+            job_id,
+            STATUS_RETRY_WAIT,
+            1,
+            3,
+            Some(Utc::now() + Duration::hours(1)),
+        )
+        .await;
+
+        let due = repository
+            .fetch_due_retry_wait_jobs()
+            .await
+            .expect("fetch due retry jobs");
+        let requeued = repository
+            .mark_retry_wait_job_requeued(job_id)
+            .await
+            .expect("mark future retry job queued");
+
+        assert!(due.is_empty());
+        assert!(requeued.is_none());
+    }
+
+    #[tokio::test]
+    async fn does_not_fetch_or_mark_retry_wait_with_exhausted_budget() {
+        let Some(repository) = repository_or_skip().await else {
+            return;
+        };
+        let job_id = Uuid::new_v4();
+        insert_job(
+            &repository,
+            job_id,
+            STATUS_RETRY_WAIT,
+            3,
+            3,
+            Some(Utc::now() - Duration::minutes(5)),
+        )
+        .await;
+
+        let due = repository
+            .fetch_due_retry_wait_jobs()
+            .await
+            .expect("fetch due retry jobs");
+        let requeued = repository
+            .mark_retry_wait_job_requeued(job_id)
+            .await
+            .expect("mark exhausted retry job queued");
+
+        assert!(due.is_empty());
+        assert!(requeued.is_none());
+    }
+
+    #[tokio::test]
+    async fn fetch_terminal_job_ids_returns_terminal_jobs() {
+        let Some(repository) = repository_or_skip().await else {
+            return;
+        };
+        let completed_id = Uuid::new_v4();
+        let queued_id = Uuid::new_v4();
+        insert_job(&repository, completed_id, STATUS_COMPLETED, 1, 3, None).await;
+        insert_job(&repository, queued_id, STATUS_QUEUED, 0, 3, None).await;
+
+        let terminal = repository
+            .fetch_terminal_job_ids(&[completed_id, queued_id])
+            .await
+            .expect("fetch terminal jobs");
+
+        assert_eq!(terminal.len(), 1);
+        assert_eq!(terminal[0].id, completed_id);
+    }
+
+    #[tokio::test]
+    async fn fetch_terminal_job_ids_returns_empty_for_no_matches() {
+        let Some(repository) = repository_or_skip().await else {
+            return;
+        };
+
+        let terminal = repository
+            .fetch_terminal_job_ids(&[Uuid::new_v4()])
+            .await
+            .expect("fetch terminal jobs");
+
+        assert!(terminal.is_empty());
     }
 }

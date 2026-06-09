@@ -153,6 +153,26 @@ impl RedisQueue {
 
         Ok(())
     }
+
+    pub async fn enqueue_job(
+        &mut self,
+        job_id: Uuid,
+        raw_s3_uri: &str,
+    ) -> Result<String, RedisQueueError> {
+        let message_id: String = redis::cmd("XADD")
+            .arg(&self.stream)
+            .arg("*")
+            .arg("job_id")
+            .arg(job_id.to_string())
+            .arg("raw_s3_uri")
+            .arg(raw_s3_uri)
+            .arg("event_version")
+            .arg("1")
+            .query_async(&mut self.connection)
+            .await?;
+
+        Ok(message_id)
+    }
 }
 
 pub fn parse_job_payload(

@@ -227,6 +227,8 @@ mod tests {
             hls_segment_seconds: 6,
             hls_segment_type: "fmp4".to_string(),
             audio_bitrate: "128k".to_string(),
+            retry_base_seconds: 60,
+            retry_max_seconds: 3600,
         };
 
         let encoder_config = EncoderConfig::from_worker_config(&worker_config);
