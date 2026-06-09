@@ -5,7 +5,9 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::process::{Command, Output};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tau_video_converter::config;
+use tau_video_converter::encoder::{self, EncoderConfig};
 use tau_video_converter::ffprobe;
+use tau_video_converter::hls;
 use tau_video_converter::redis_queue::{
     parse_job_payload, RedisPayloadError, RedisQueue, RedisStreamMessage,
 };
@@ -309,9 +311,129 @@ async fn process_redis_message(
                 }
             }
 
+            let encoder_config = EncoderConfig::from_worker_config(worker_config);
+            let package_dir =
+                match hls::create_package_dir_async(&worker_config.work_dir, job.id).await {
+                    Ok(dir) => dir,
+                    Err(error) => {
+                        eprintln!("failed to create package dir for job {}: {error}", job.id);
+                        return release_job_to_retry_wait_and_ack(
+                            repository,
+                            redis_queue,
+                            job.id,
+                            &payload.message_id,
+                            JobErrorMetadata {
+                                message: error.to_string(),
+                                code: Some("PACKAGE_DIR_FAILED".to_string()),
+                                stage: Some("hls_package".to_string()),
+                            },
+                        )
+                        .await;
+                    }
+                };
+
+            if let Err(error) =
+                encoder::encode_h264_hls(&encoder_config, &temp_path, &package_dir).await
+            {
+                eprintln!("H264 HLS encode failed for job {}: {error}", job.id);
+                return release_job_to_retry_wait_and_ack(
+                    repository,
+                    redis_queue,
+                    job.id,
+                    &payload.message_id,
+                    JobErrorMetadata {
+                        message: error.to_string(),
+                        code: Some("H264_ENCODE_FAILED".to_string()),
+                        stage: Some("hls_encode".to_string()),
+                    },
+                )
+                .await;
+            }
+
+            if let Err(error) =
+                encoder::encode_av1_hls(&encoder_config, &temp_path, &package_dir).await
+            {
+                eprintln!("AV1 HLS encode failed for job {}: {error}", job.id);
+                return release_job_to_retry_wait_and_ack(
+                    repository,
+                    redis_queue,
+                    job.id,
+                    &payload.message_id,
+                    JobErrorMetadata {
+                        message: error.to_string(),
+                        code: Some("AV1_ENCODE_FAILED".to_string()),
+                        stage: Some("hls_encode".to_string()),
+                    },
+                )
+                .await;
+            }
+
+            let h264_playlist = package_dir.join("h264/index.m3u8");
+            if let Err(error) = hls::validate_playlist(&h264_playlist, "h264") {
+                eprintln!(
+                    "H264 playlist validation failed for job {}: {error}",
+                    job.id
+                );
+                return release_job_to_retry_wait_and_ack(
+                    repository,
+                    redis_queue,
+                    job.id,
+                    &payload.message_id,
+                    JobErrorMetadata {
+                        message: error.to_string(),
+                        code: Some("H264_PLAYLIST_INVALID".to_string()),
+                        stage: Some("hls_validate".to_string()),
+                    },
+                )
+                .await;
+            }
+
+            let av1_playlist = package_dir.join("av1/index.m3u8");
+            if let Err(error) = hls::validate_playlist(&av1_playlist, "av1") {
+                eprintln!("AV1 playlist validation failed for job {}: {error}", job.id);
+                return release_job_to_retry_wait_and_ack(
+                    repository,
+                    redis_queue,
+                    job.id,
+                    &payload.message_id,
+                    JobErrorMetadata {
+                        message: error.to_string(),
+                        code: Some("AV1_PLAYLIST_INVALID".to_string()),
+                        stage: Some("hls_validate".to_string()),
+                    },
+                )
+                .await;
+            }
+
+            let master_content = hls::generate_master_playlist(
+                "avc1.64001f,mp4a.40.2",
+                "av01.0.04M.10.0.110.09.16.09.0,mp4a.40.2",
+                2_000_000,
+                1_500_000,
+                None,
+                None,
+            );
+
+            if let Err(error) = hls::write_master_playlist(&package_dir, &master_content).await {
+                eprintln!("master playlist write failed for job {}: {error}", job.id);
+                return release_job_to_retry_wait_and_ack(
+                    repository,
+                    redis_queue,
+                    job.id,
+                    &payload.message_id,
+                    JobErrorMetadata {
+                        message: error.to_string(),
+                        code: Some("MASTER_PLAYLIST_FAILED".to_string()),
+                        stage: Some("hls_package".to_string()),
+                    },
+                )
+                .await;
+            }
+
             eprintln!(
-                "M3 complete for job {}; acking Redis, job remains in processing (M3 placeholder)",
-                job.id
+                "M4 complete for job {}; HLS package ready at {}, acking Redis, job remains in processing (M4 placeholder for M5)",
+                job.id,
+                package_dir.display()
             );
             redis_queue
                 .ack(&payload.message_id)
@@ -347,6 +469,32 @@ async fn process_redis_message(
     }
 
     Ok(())
+}
+
+async fn release_job_to_retry_wait_and_ack(
+    repository: &VideoJobRepository,
+    redis_queue: &mut RedisQueue,
+    job_id: uuid::Uuid,
+    message_id: &str,
+    error: JobErrorMetadata,
+) -> Result<(), String> {
+    repository
+        .release_to_retry_wait(
+            job_id,
+            chrono::Utc::now() + chrono::Duration::seconds(60),
+            error,
+        )
+        .await
+        .map_err(|error| {
+            format!(
+                "database failed to release job {job_id} to retry_wait for Redis message {message_id} before XACK: {error}"
+            )
+        })?;
+
+    redis_queue
+        .ack(message_id)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 fn should_ack_not_ready(not_ready: &ClaimNotReady) -> bool {
@@ -452,6 +600,24 @@ fn check_required_env() -> Result<(), String> {
     config::optional_env("REDIS_CONSUMER", config::DEFAULT_REDIS_CONSUMER)
         .map_err(|error| error.to_string())?;
     config::optional_env("FFPROBE_PATH", config::DEFAULT_FFPROBE_PATH)
+        .map_err(|error| error.to_string())?;
+    config::optional_env("FFMPEG_PATH", config::DEFAULT_FFMPEG_PATH)
+        .map_err(|error| error.to_string())?;
+    config::optional_env("H264_PRESET", config::DEFAULT_H264_PRESET)
+        .map_err(|error| error.to_string())?;
+    config::optional_env("AV1_ENCODER", config::DEFAULT_AV1_ENCODER)
+        .map_err(|error| error.to_string())?;
+    config::optional_env("HLS_SEGMENT_TYPE", config::DEFAULT_HLS_SEGMENT_TYPE)
+        .map_err(|error| error.to_string())?;
+    config::optional_env("AUDIO_BITRATE", config::DEFAULT_AUDIO_BITRATE)
+        .map_err(|error| error.to_string())?;
+    config::optional_positive_u32("H264_CRF", config::DEFAULT_H264_CRF)
+        .map_err(|error| error.to_string())?;
+    config::optional_positive_u32("AV1_CRF", config::DEFAULT_AV1_CRF)
+        .map_err(|error| error.to_string())?;
+    config::optional_positive_u32("AV1_PRESET", config::DEFAULT_AV1_PRESET)
+        .map_err(|error| error.to_string())?;
+    config::optional_positive_u32("HLS_SEGMENT_SECONDS", config::DEFAULT_HLS_SEGMENT_SECONDS)
         .map_err(|error| error.to_string())?;
 
     let mut missing_groups = Vec::new();

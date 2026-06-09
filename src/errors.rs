@@ -58,3 +58,33 @@ pub enum FfprobeError {
     #[error("ffprobe validation failed: {message}")]
     ValidationFailed { message: String },
 }
+
+#[derive(Debug, Error)]
+pub enum EncoderError {
+    #[error("ffmpeg execution failed for {codec}: {message}")]
+    ExecutionFailed { codec: String, message: String },
+    #[error("ffmpeg exited with non-zero status for {codec}: {status}; stderr={stderr}")]
+    NonZeroExit {
+        codec: String,
+        status: String,
+        stderr: String,
+    },
+    #[error("I/O error during encoding for {codec}: {message}")]
+    IoError { codec: String, message: String },
+}
+
+#[derive(Debug, Error)]
+pub enum HlsError {
+    #[error("failed to create package directory at {path}: {message}")]
+    PackageDirFailed { path: String, message: String },
+    #[error("playlist validation failed for {variant}: {message}")]
+    PlaylistValidation { variant: String, message: String },
+    #[error("master playlist generation failed: {message}")]
+    MasterPlaylist { message: String },
+    #[error("playlist contains absolute or S3 URL: {url}")]
+    AbsoluteUrl { url: String },
+    #[error("playlist references missing file: {path}")]
+    MissingReference { path: String },
+    #[error("playlist has zero segments for variant {variant}")]
+    ZeroSegments { variant: String },
+}

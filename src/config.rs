@@ -7,7 +7,16 @@ pub const DEFAULT_REDIS_STREAM: &str = "video:jobs";
 pub const DEFAULT_REDIS_GROUP: &str = "video-pipeline";
 pub const DEFAULT_REDIS_CONSUMER: &str = "video-ec2-1";
 pub const DEFAULT_FFPROBE_PATH: &str = "ffprobe";
+pub const DEFAULT_FFMPEG_PATH: &str = "ffmpeg";
 pub const DEFAULT_MAX_FFMPEG_ERROR_BYTES: u64 = 16_384;
+pub const DEFAULT_H264_CRF: u32 = 23;
+pub const DEFAULT_H264_PRESET: &str = "veryfast";
+pub const DEFAULT_AV1_ENCODER: &str = "libsvtav1";
+pub const DEFAULT_AV1_CRF: u32 = 35;
+pub const DEFAULT_AV1_PRESET: u32 = 8;
+pub const DEFAULT_HLS_SEGMENT_SECONDS: u32 = 6;
+pub const DEFAULT_HLS_SEGMENT_TYPE: &str = "fmp4";
+pub const DEFAULT_AUDIO_BITRATE: &str = "128k";
 
 #[derive(Debug, Clone)]
 pub struct WorkerConfig {
@@ -26,6 +35,15 @@ pub struct WorkerConfig {
     pub job_lock_seconds: u64,
     pub ffprobe_path: String,
     pub max_ffmpeg_error_bytes: u64,
+    pub ffmpeg_path: String,
+    pub h264_crf: u32,
+    pub h264_preset: String,
+    pub av1_encoder: String,
+    pub av1_crf: u32,
+    pub av1_preset: u32,
+    pub hls_segment_seconds: u32,
+    pub hls_segment_type: String,
+    pub audio_bitrate: String,
 }
 
 impl WorkerConfig {
@@ -52,6 +70,18 @@ impl WorkerConfig {
                 "MAX_FFMPEG_ERROR_BYTES",
                 DEFAULT_MAX_FFMPEG_ERROR_BYTES,
             )?,
+            ffmpeg_path: optional_env("FFMPEG_PATH", DEFAULT_FFMPEG_PATH)?,
+            h264_crf: optional_positive_u32("H264_CRF", DEFAULT_H264_CRF)?,
+            h264_preset: optional_env("H264_PRESET", DEFAULT_H264_PRESET)?,
+            av1_encoder: optional_env("AV1_ENCODER", DEFAULT_AV1_ENCODER)?,
+            av1_crf: optional_positive_u32("AV1_CRF", DEFAULT_AV1_CRF)?,
+            av1_preset: optional_positive_u32("AV1_PRESET", DEFAULT_AV1_PRESET)?,
+            hls_segment_seconds: optional_positive_u32(
+                "HLS_SEGMENT_SECONDS",
+                DEFAULT_HLS_SEGMENT_SECONDS,
+            )?,
+            hls_segment_type: optional_env("HLS_SEGMENT_TYPE", DEFAULT_HLS_SEGMENT_TYPE)?,
+            audio_bitrate: optional_env("AUDIO_BITRATE", DEFAULT_AUDIO_BITRATE)?,
         })
     }
 }
@@ -101,6 +131,16 @@ pub fn optional_positive_u64(name: &str, default: u64) -> Result<u64, ConfigErro
     }
 }
 
+pub fn optional_positive_u32(name: &str, default: u32) -> Result<u32, ConfigError> {
+    match env::var(name) {
+        Ok(value) => parse_positive_u32(name, value),
+        Err(env::VarError::NotPresent) => Ok(default),
+        Err(env::VarError::NotUnicode(_)) => Err(ConfigError::NotUnicode {
+            name: name.to_string(),
+        }),
+    }
+}
+
 pub fn required_env(name: &str) -> Result<String, ConfigError> {
     match env::var(name) {
         Ok(value) => {
@@ -125,6 +165,19 @@ pub fn required_env(name: &str) -> Result<String, ConfigError> {
 fn parse_positive_u64(name: &str, value: String) -> Result<u64, ConfigError> {
     let parsed = value
         .parse::<u64>()
+        .ok()
+        .filter(|parsed| *parsed > 0)
+        .ok_or_else(|| ConfigError::InvalidPositiveInteger {
+            name: name.to_string(),
+            value,
+        })?;
+
+    Ok(parsed)
+}
+
+fn parse_positive_u32(name: &str, value: String) -> Result<u32, ConfigError> {
+    let parsed = value
+        .parse::<u32>()
         .ok()
         .filter(|parsed| *parsed > 0)
         .ok_or_else(|| ConfigError::InvalidPositiveInteger {
