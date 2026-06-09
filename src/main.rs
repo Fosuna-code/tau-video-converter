@@ -5,12 +5,14 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::process::{Command, Output};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tau_video_converter::config;
+use tau_video_converter::ffprobe;
 use tau_video_converter::redis_queue::{
     parse_job_payload, RedisPayloadError, RedisQueue, RedisStreamMessage,
 };
 use tau_video_converter::repo::{
-    ClaimJobResult, ClaimNotReady, ClaimNotReadyReason, VideoJobRepository,
+    ClaimJobResult, ClaimNotReady, ClaimNotReadyReason, JobErrorMetadata, VideoJobRepository,
 };
+use tau_video_converter::s3_store::{self, S3Route};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -72,6 +74,12 @@ async fn run_worker_loop() -> Result<(), String> {
     .await
     .map_err(|error| error.to_string())?;
 
+    let aws_sdk_config = aws_config::defaults(aws_config::BehaviorVersion::latest())
+        .region(aws_config::Region::new(worker_config.region.clone()))
+        .load()
+        .await;
+    let s3_client = aws_sdk_s3::Client::new(&aws_sdk_config);
+
     redis_queue
         .ensure_group()
         .await
@@ -89,7 +97,14 @@ async fn run_worker_loop() -> Result<(), String> {
     }
 
     for message in pending_messages {
-        process_redis_message(&repository, &mut redis_queue, &worker_config, message).await?;
+        process_redis_message(
+            &repository,
+            &mut redis_queue,
+            &worker_config,
+            &s3_client,
+            message,
+        )
+        .await?;
     }
 
     loop {
@@ -99,7 +114,14 @@ async fn run_worker_loop() -> Result<(), String> {
             .map_err(|error| error.to_string())?;
 
         for message in messages {
-            process_redis_message(&repository, &mut redis_queue, &worker_config, message).await?;
+            process_redis_message(
+                &repository,
+                &mut redis_queue,
+                &worker_config,
+                &s3_client,
+                message,
+            )
+            .await?;
         }
     }
 }
@@ -108,6 +130,7 @@ async fn process_redis_message(
     repository: &VideoJobRepository,
     redis_queue: &mut RedisQueue,
     worker_config: &config::WorkerConfig,
+    s3_client: &aws_sdk_s3::Client,
     message: RedisStreamMessage,
 ) -> Result<(), String> {
     let payload = match parse_job_payload(&message) {
@@ -126,6 +149,36 @@ async fn process_redis_message(
         }
     };
 
+    let s3_route = match S3Route::parse(&payload.raw_s3_uri) {
+        Ok(route) => route,
+        Err(error) => {
+            eprintln!(
+                "acking Redis message {} with unparseable S3 URI: {error}",
+                payload.message_id
+            );
+            redis_queue
+                .ack(&payload.message_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            return Ok(());
+        }
+    };
+
+    if !s3_route.is_allowed(
+        &worker_config.allowed_raw_bucket,
+        &worker_config.allowed_raw_prefix,
+    ) {
+        eprintln!(
+            "S3 route not allowed for job {}: bucket={}, key={}; acking without DB mutation",
+            payload.job_id, s3_route.bucket, s3_route.key
+        );
+        redis_queue
+            .ack(&payload.message_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        return Ok(());
+    }
+
     let claim_result = repository
         .claim_job(
             payload.job_id,
@@ -143,8 +196,122 @@ async fn process_redis_message(
     match claim_result {
         ClaimJobResult::Claimed(job) => {
             eprintln!(
-                "claimed job {} from Redis message {}; acking after DB advancement",
+                "claimed job {} from Redis message {}; proceeding to S3 download",
                 job.id, payload.message_id
+            );
+
+            if !s3_route.matches_db(&job.raw_bucket, &job.raw_key) {
+                eprintln!(
+                    "S3 route mismatch for job {}: redis={}/{}, db={}/{}; failing closed",
+                    job.id, s3_route.bucket, s3_route.key, job.raw_bucket, job.raw_key
+                );
+                repository
+                    .mark_failed_terminal(
+                        job.id,
+                        JobErrorMetadata {
+                            message: format!(
+                                "S3 route mismatch: redis={}/{}, db={}/{}",
+                                s3_route.bucket, s3_route.key, job.raw_bucket, job.raw_key
+                            ),
+                            code: Some("ROUTE_MISMATCH".to_string()),
+                            stage: Some("s3_validate".to_string()),
+                        },
+                    )
+                    .await
+                    .map_err(|error| {
+                        format!(
+                            "database failed to record route mismatch for Redis message {} job {} before XACK: {error}",
+                            payload.message_id, job.id
+                        )
+                    })?;
+                redis_queue
+                    .ack(&payload.message_id)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                return Ok(());
+            }
+
+            let temp_path = match s3_store::download_raw_to_temp(
+                s3_client,
+                &s3_route,
+                &worker_config.work_dir,
+                job.id,
+            )
+            .await
+            {
+                Ok(path) => path,
+                Err(error) => {
+                    eprintln!("S3 download failed for job {}: {error}", job.id);
+                    repository
+                        .release_to_retry_wait(
+                            job.id,
+                            chrono::Utc::now() + chrono::Duration::seconds(60),
+                            JobErrorMetadata {
+                                message: error.to_string(),
+                                code: Some("S3_DOWNLOAD_FAILED".to_string()),
+                                stage: Some("s3_download".to_string()),
+                            },
+                        )
+                        .await
+                        .map_err(|error| {
+                            format!(
+                                "database failed to release job {} to retry_wait for Redis message {} before XACK: {error}",
+                                job.id, payload.message_id
+                            )
+                        })?;
+                    redis_queue
+                        .ack(&payload.message_id)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    return Ok(());
+                }
+            };
+
+            match ffprobe::validate_media(
+                &worker_config.ffprobe_path,
+                &temp_path,
+                worker_config.max_ffmpeg_error_bytes as usize,
+            )
+            .await
+            {
+                Ok(media_info) => {
+                    eprintln!(
+                        "ffprobe validated job {} raw file: duration={:?}s, video={:?}, audio={:?}",
+                        job.id,
+                        media_info.duration_seconds,
+                        media_info.video_codec,
+                        media_info.audio_codec
+                    );
+                }
+                Err(error) => {
+                    eprintln!("ffprobe validation failed for job {}: {error}", job.id);
+                    repository
+                        .mark_failed_terminal(
+                            job.id,
+                            JobErrorMetadata {
+                                message: error.to_string(),
+                                code: Some("FFPROBE_VALIDATION_FAILED".to_string()),
+                                stage: Some("ffprobe".to_string()),
+                            },
+                        )
+                        .await
+                        .map_err(|error| {
+                            format!(
+                                "database failed to record ffprobe failure for Redis message {} job {} before XACK: {error}",
+                                payload.message_id, job.id
+                            )
+                        })?;
+                    redis_queue
+                        .ack(&payload.message_id)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    return Ok(());
+                }
+            }
+
+            eprintln!(
+                "M3 complete for job {}; acking Redis, job remains in processing (M3 placeholder)",
+                job.id
             );
             redis_queue
                 .ack(&payload.message_id)
@@ -284,6 +451,8 @@ fn check_required_env() -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     config::optional_env("REDIS_CONSUMER", config::DEFAULT_REDIS_CONSUMER)
         .map_err(|error| error.to_string())?;
+    config::optional_env("FFPROBE_PATH", config::DEFAULT_FFPROBE_PATH)
+        .map_err(|error| error.to_string())?;
 
     let mut missing_groups = Vec::new();
     if config::resolve_region().is_err() {
@@ -298,6 +467,12 @@ fn check_required_env() -> Result<(), String> {
 
     if missing_groups.is_empty() {
         config::optional_positive_u64("JOB_LOCK_SECONDS", config::DEFAULT_JOB_LOCK_SECONDS)
+            .and_then(|_| {
+                config::optional_positive_u64(
+                    "MAX_FFMPEG_ERROR_BYTES",
+                    config::DEFAULT_MAX_FFMPEG_ERROR_BYTES,
+                )
+            })
             .map(|_| ())
             .map_err(|error| error.to_string())
     } else {

@@ -6,6 +6,8 @@ pub const DEFAULT_JOB_LOCK_SECONDS: u64 = 7200;
 pub const DEFAULT_REDIS_STREAM: &str = "video:jobs";
 pub const DEFAULT_REDIS_GROUP: &str = "video-pipeline";
 pub const DEFAULT_REDIS_CONSUMER: &str = "video-ec2-1";
+pub const DEFAULT_FFPROBE_PATH: &str = "ffprobe";
+pub const DEFAULT_MAX_FFMPEG_ERROR_BYTES: u64 = 16_384;
 
 #[derive(Debug, Clone)]
 pub struct WorkerConfig {
@@ -22,6 +24,8 @@ pub struct WorkerConfig {
     pub allowed_raw_bucket: String,
     pub output_bucket: String,
     pub job_lock_seconds: u64,
+    pub ffprobe_path: String,
+    pub max_ffmpeg_error_bytes: u64,
 }
 
 impl WorkerConfig {
@@ -43,6 +47,11 @@ impl WorkerConfig {
             allowed_raw_bucket: resolve_bucket("ALLOWED_RAW_BUCKET")?,
             output_bucket: resolve_bucket("OUTPUT_BUCKET")?,
             job_lock_seconds: optional_positive_u64("JOB_LOCK_SECONDS", DEFAULT_JOB_LOCK_SECONDS)?,
+            ffprobe_path: optional_env("FFPROBE_PATH", DEFAULT_FFPROBE_PATH)?,
+            max_ffmpeg_error_bytes: optional_positive_u64(
+                "MAX_FFMPEG_ERROR_BYTES",
+                DEFAULT_MAX_FFMPEG_ERROR_BYTES,
+            )?,
         })
     }
 }

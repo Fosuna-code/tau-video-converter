@@ -29,3 +29,32 @@ pub enum RedisQueueError {
     #[error("redis error: {0}")]
     Redis(#[from] redis::RedisError),
 }
+
+#[derive(Debug, Error)]
+pub enum S3Error {
+    #[error("invalid S3 URI: {uri}")]
+    InvalidUri { uri: String },
+    #[error("S3 route not allowed: bucket={bucket}, key={key}")]
+    RouteNotAllowed { bucket: String, key: String },
+    #[error("S3 route mismatch: redis={redis_bucket}/{redis_key}, db={db_bucket}/{db_key}")]
+    RouteMismatch {
+        redis_bucket: String,
+        redis_key: String,
+        db_bucket: String,
+        db_key: String,
+    },
+    #[error("S3 download failed for s3://{bucket}/{key}: {message}")]
+    DownloadFailed {
+        bucket: String,
+        key: String,
+        message: String,
+    },
+}
+
+#[derive(Debug, Error)]
+pub enum FfprobeError {
+    #[error("ffprobe execution failed: {message}")]
+    ExecutionFailed { message: String },
+    #[error("ffprobe validation failed: {message}")]
+    ValidationFailed { message: String },
+}

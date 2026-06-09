@@ -301,6 +301,8 @@ Add/adapt guarded claim state against the backend processing job/MovieAsset life
 Create group, implement blocking reads, pending recovery, and safe `XACK`. Acceptance: synthetic job is consumed but not acknowledged before DB advancement.
 ### M3: S3 download
 Parse Redis S3 URI, enforce allow-list, confirm DB route, stream raw object to temp file, validate with ffprobe. Acceptance: missing/disallowed input never downloads, mutates, or deletes raw objects.
+
+> **M3 implementation note (placeholder):** S3 raw input parsing, allow-list enforcement before DB mutation, DB route confirmation after claim, async S3 download to WORK_DIR temp file, and ffprobe validation are implemented. After successful validation, Redis is XACK'd and the job remains in `processing` as a temporary placeholder until M4 (HLS encode) and M5 (upload/finalize) are complete. HLS encoding, upload/finalize, retry scheduling, and raw deletion are not implemented in this milestone.
 ### M4: HLS encode/package
 Implement sequential H264 and AV1 HLS VOD packaging using ffmpeg, validate playlists, and generate master playlist. Acceptance: fixture MP4 creates both variants, master references both, and no full-length output MP4 is produced.
 ### M5: Upload/finalize/retain
