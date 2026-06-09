@@ -49,6 +49,18 @@ pub enum S3Error {
         key: String,
         message: String,
     },
+    #[error("S3 upload failed for s3://{bucket}/{key}: {message}")]
+    UploadFailed {
+        bucket: String,
+        key: String,
+        message: String,
+    },
+    #[error("S3 verification failed for s3://{bucket}/{key}: {message}")]
+    VerificationFailed {
+        bucket: String,
+        key: String,
+        message: String,
+    },
 }
 
 #[derive(Debug, Error)]

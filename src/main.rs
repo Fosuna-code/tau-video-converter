@@ -12,7 +12,8 @@ use tau_video_converter::redis_queue::{
     parse_job_payload, RedisPayloadError, RedisQueue, RedisStreamMessage,
 };
 use tau_video_converter::repo::{
-    ClaimJobResult, ClaimNotReady, ClaimNotReadyReason, JobErrorMetadata, VideoJobRepository,
+    ClaimJobResult, ClaimNotReady, ClaimNotReadyReason, HlsCompletionMetadata, JobErrorMetadata,
+    VideoJobRepository,
 };
 use tau_video_converter::s3_store::{self, S3Route};
 
@@ -269,7 +270,7 @@ async fn process_redis_message(
                 }
             };
 
-            match ffprobe::validate_media(
+            let media_info = match ffprobe::validate_media(
                 &worker_config.ffprobe_path,
                 &temp_path,
                 worker_config.max_ffmpeg_error_bytes as usize,
@@ -284,6 +285,7 @@ async fn process_redis_message(
                         media_info.video_codec,
                         media_info.audio_codec
                     );
+                    media_info
                 }
                 Err(error) => {
                     eprintln!("ffprobe validation failed for job {}: {error}", job.id);
@@ -309,7 +311,7 @@ async fn process_redis_message(
                         .map_err(|error| error.to_string())?;
                     return Ok(());
                 }
-            }
+            };
 
             let encoder_config = EncoderConfig::from_worker_config(worker_config);
             let package_dir =
@@ -431,14 +433,169 @@ async fn process_redis_message(
             }
 
             eprintln!(
-                "M4 complete for job {}; HLS package ready at {}, acking Redis, job remains in processing (M4 placeholder for M5)",
+                "M4 complete for job {}; HLS package ready at {}, proceeding to M5 upload",
                 job.id,
                 package_dir.display()
             );
-            redis_queue
-                .ack(&payload.message_id)
-                .await
-                .map_err(|error| error.to_string())?;
+
+            let uploaded_keys = match s3_store::upload_hls_package(
+                s3_client,
+                &job.output_bucket,
+                &job.output_prefix,
+                &package_dir,
+            )
+            .await
+            {
+                Ok(keys) => {
+                    eprintln!(
+                        "uploaded {} HLS objects for job {} to s3://{}/{}",
+                        keys.len(),
+                        job.id,
+                        job.output_bucket,
+                        job.output_prefix
+                    );
+                    keys
+                }
+                Err(error) => {
+                    eprintln!("S3 upload failed for job {}: {error}", job.id);
+                    return release_job_to_retry_wait_and_ack(
+                        repository,
+                        redis_queue,
+                        job.id,
+                        &payload.message_id,
+                        JobErrorMetadata {
+                            message: error.to_string(),
+                            code: Some("S3_UPLOAD_FAILED".to_string()),
+                            stage: Some("s3_upload".to_string()),
+                        },
+                    )
+                    .await;
+                }
+            };
+
+            if let Err(error) =
+                s3_store::verify_uploaded_objects(s3_client, &job.output_bucket, &job.output_prefix)
+                    .await
+            {
+                eprintln!("S3 verification failed for job {}: {error}", job.id);
+                return release_job_to_retry_wait_and_ack(
+                    repository,
+                    redis_queue,
+                    job.id,
+                    &payload.message_id,
+                    JobErrorMetadata {
+                        message: error.to_string(),
+                        code: Some("S3_VERIFICATION_FAILED".to_string()),
+                        stage: Some("s3_verify".to_string()),
+                    },
+                )
+                .await;
+            }
+
+            eprintln!("S3 verification passed for job {}", job.id);
+
+            let hls_master_key =
+                s3_store::build_s3_key_from_relative(&job.output_prefix, "master.m3u8");
+            let av1_playlist_key =
+                s3_store::build_s3_key_from_relative(&job.output_prefix, "av1/index.m3u8");
+            let h264_playlist_key =
+                s3_store::build_s3_key_from_relative(&job.output_prefix, "h264/index.m3u8");
+            let av1_segment_count =
+                uploaded_segment_count(&uploaded_keys, &job.output_prefix, "av1");
+            let h264_segment_count =
+                uploaded_segment_count(&uploaded_keys, &job.output_prefix, "h264");
+            let hls_object_count = i32::try_from(uploaded_keys.len()).map_err(|_| {
+                format!(
+                    "uploaded HLS object count {} exceeds database integer range for job {}",
+                    uploaded_keys.len(),
+                    job.id
+                )
+            })?;
+
+            let hls_manifest_json = serde_json::json!({
+                "hls_prefix": job.output_prefix.clone(),
+                "output_bucket": job.output_bucket.clone(),
+                "master_key": hls_master_key.clone(),
+                "av1_playlist_key": av1_playlist_key.clone(),
+                "h264_playlist_key": h264_playlist_key.clone(),
+                "object_count": hls_object_count,
+                "duration_seconds": media_info.duration_seconds,
+                "source_video_codec_summary": media_info.video_codec.clone(),
+                "source_audio_codec_summary": media_info.audio_codec.clone(),
+                "processor_version": VERSION,
+                "encoding_profile": {
+                    "h264": {
+                        "encoder": "libx264",
+                        "crf": worker_config.h264_crf,
+                        "preset": worker_config.h264_preset.clone(),
+                    },
+                    "av1": {
+                        "encoder": worker_config.av1_encoder.clone(),
+                        "crf": worker_config.av1_crf,
+                        "preset": worker_config.av1_preset,
+                    },
+                    "audio_bitrate": worker_config.audio_bitrate.clone(),
+                    "hls_segment_seconds": worker_config.hls_segment_seconds,
+                    "hls_segment_type": worker_config.hls_segment_type.clone(),
+                },
+                "renditions": [
+                    {
+                        "name": "av1",
+                        "playlist_key": av1_playlist_key.clone(),
+                        "codec_summary": worker_config.av1_encoder.clone(),
+                        "segment_count": av1_segment_count,
+                    },
+                    {
+                        "name": "h264",
+                        "playlist_key": h264_playlist_key.clone(),
+                        "codec_summary": "libx264",
+                        "segment_count": h264_segment_count,
+                    },
+                ],
+                "uploaded_keys": uploaded_keys.clone(),
+            });
+
+            let completion_metadata = HlsCompletionMetadata {
+                hls_master_key,
+                av1_playlist_key: Some(av1_playlist_key),
+                h264_playlist_key: Some(h264_playlist_key),
+                hls_object_count,
+                hls_manifest_json: Some(hls_manifest_json),
+                raw_retained_until: None,
+            };
+
+            match repository.mark_completed(job.id, completion_metadata).await {
+                Ok(Some(completed_job)) => {
+                    eprintln!(
+                        "job {} marked completed with {} HLS objects",
+                        completed_job.id, completed_job.hls_object_count
+                    );
+                    redis_queue
+                        .ack(&payload.message_id)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                }
+                Ok(None) => {
+                    eprintln!(
+                        "mark_completed returned no rows for job {} after successful upload; NOT XACKing Redis",
+                        job.id
+                    );
+                    return Err(format!(
+                        "database completion did not advance job {} after S3 upload",
+                        job.id
+                    ));
+                }
+                Err(error) => {
+                    eprintln!(
+                        "database failed to mark job {} completed after successful upload: {error}; NOT XACKing Redis",
+                        job.id
+                    );
+                    return Err(format!(
+                        "database completion failed for job {} after S3 upload: {error}",
+                        job.id
+                    ));
+                }
+            }
         }
         ClaimJobResult::AlreadyTerminal(job) => {
             eprintln!(
@@ -506,6 +663,16 @@ fn should_ack_not_ready(not_ready: &ClaimNotReady) -> bool {
 
 fn describe_payload_error(error: &RedisPayloadError) -> String {
     error.to_string()
+}
+
+fn uploaded_segment_count(uploaded_keys: &[String], output_prefix: &str, variant: &str) -> usize {
+    let variant_prefix =
+        s3_store::build_s3_key_from_relative(output_prefix, &format!("{variant}/"));
+
+    uploaded_keys
+        .iter()
+        .filter(|key| key.starts_with(&variant_prefix) && key.ends_with(".m4s"))
+        .count()
 }
 
 async fn run_check() -> Result<(), String> {
@@ -962,7 +1129,7 @@ fn now_millis() -> u128 {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_endpoint, should_ack_not_ready};
+    use super::{parse_endpoint, should_ack_not_ready, uploaded_segment_count};
     use tau_video_converter::repo::{ClaimNotReady, ClaimNotReadyReason};
 
     #[test]
@@ -1012,5 +1179,28 @@ mod tests {
         assert!(should_ack_not_ready(&attempt_budget));
         assert!(!should_ack_not_ready(&processing));
         assert!(!should_ack_not_ready(&retry_after));
+    }
+
+    #[test]
+    fn counts_uploaded_segments_with_trailing_output_prefix() {
+        let uploaded_keys = vec![
+            "hls/job-123/master.m3u8".to_string(),
+            "hls/job-123/av1/index.m3u8".to_string(),
+            "hls/job-123/av1/init.mp4".to_string(),
+            "hls/job-123/av1/seg_00000.m4s".to_string(),
+            "hls/job-123/h264/index.m3u8".to_string(),
+            "hls/job-123/h264/init.mp4".to_string(),
+            "hls/job-123/h264/seg_00000.m4s".to_string(),
+            "hls/job-123/h264/seg_00001.m4s".to_string(),
+        ];
+
+        assert_eq!(
+            uploaded_segment_count(&uploaded_keys, "hls/job-123/", "av1"),
+            1
+        );
+        assert_eq!(
+            uploaded_segment_count(&uploaded_keys, "hls/job-123/", "h264"),
+            2
+        );
     }
 }
