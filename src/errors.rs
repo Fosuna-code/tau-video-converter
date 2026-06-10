@@ -26,6 +26,8 @@ pub enum RepositoryError {
 
 #[derive(Debug, Error)]
 pub enum RedisQueueError {
+    #[error("redis {operation} timed out")]
+    Timeout { operation: &'static str },
     #[error("redis error: {0}")]
     Redis(#[from] redis::RedisError),
 }

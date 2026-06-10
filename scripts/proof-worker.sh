@@ -349,6 +349,7 @@ fi
 echo "== Waiting for terminal job status =="
 deadline=$(( $(date +%s) + WAIT_SECONDS ))
 status=""
+queued_polls=0
 while true; do
     row="$(psql "$DATABASE_URL" -X -A -t \
         -v ON_ERROR_STOP=1 \
@@ -373,6 +374,18 @@ SQL
 
     IFS=$'\t' read -r status hls_master_key hls_object_count last_error_code last_error_stage last_error <<<"$row"
     echo "$(date -Is) status=$status objects=$hls_object_count master=${hls_master_key:-none}"
+
+    if [[ "$status" == "queued" ]]; then
+        queued_polls=$((queued_polls + 1))
+        if [[ "$queued_polls" -eq 3 || $((queued_polls % 12)) -eq 0 ]]; then
+            echo "job is still queued; useful checks:"
+            echo "  sudo journalctl -u video-worker --since \"10 minutes ago\" --no-pager | grep \"$JOB_ID\\|job consumed\\|ERROR\\|WARN\""
+            echo "  redis-cli -u \"\$REDIS_URL\" XRANGE \"$REDIS_STREAM\" - + COUNT 10"
+            echo "  redis-cli -u \"\$REDIS_URL\" XPENDING \"$REDIS_STREAM\" \"$REDIS_GROUP\""
+        fi
+    else
+        queued_polls=0
+    fi
 
     case "$status" in
         completed|failed|cancelled)

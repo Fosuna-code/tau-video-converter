@@ -6,10 +6,11 @@ use std::process::{Command, Output};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tau_video_converter::config;
 use tau_video_converter::encoder::{self, EncoderConfig};
+use tau_video_converter::errors::RedisQueueError;
 use tau_video_converter::ffprobe;
 use tau_video_converter::hls;
 use tau_video_converter::redis_queue::{
-    parse_job_payload, RedisPayloadError, RedisQueue, RedisStreamMessage,
+    is_reconnectable_timeout, parse_job_payload, RedisPayloadError, RedisQueue, RedisStreamMessage,
 };
 use tau_video_converter::repo::{
     ClaimJobResult, ClaimNotReady, ClaimNotReadyReason, HlsCompletionMetadata, JobErrorMetadata,
@@ -96,17 +97,28 @@ async fn run_worker_loop() -> Result<(), String> {
     run_recovery_scan(&repository, &mut redis_queue, &worker_config).await?;
 
     recover_and_process_pending_messages(&repository, &mut redis_queue, &worker_config, &s3_client)
-        .await?;
+        .await
+        .map_err(|error| error.to_string())?;
 
     let mut last_recovery = std::time::Instant::now();
 
     info!(stage = "worker", status = "started", "worker loop running");
 
     loop {
-        let messages = redis_queue
-            .read_new()
-            .await
-            .map_err(|error| error.to_string())?;
+        let messages = match redis_queue.read_new().await {
+            Ok(messages) => messages,
+            Err(error) if is_reconnectable_timeout(&error) => {
+                warn!(
+                    error = %error,
+                    stage = "redis_read",
+                    status = "timeout",
+                    "Redis read timed out; reconnecting"
+                );
+                reconnect_redis_queue(&mut redis_queue).await?;
+                continue;
+            }
+            Err(error) => return Err(error.to_string()),
+        };
 
         for message in messages {
             process_redis_message(
@@ -125,7 +137,7 @@ async fn run_worker_loop() -> Result<(), String> {
             {
                 warn!(error = %error, stage = "recovery", "periodic recovery scan failed");
             }
-            if let Err(error) = recover_and_process_pending_messages(
+            match recover_and_process_pending_messages(
                 &repository,
                 &mut redis_queue,
                 &worker_config,
@@ -133,9 +145,52 @@ async fn run_worker_loop() -> Result<(), String> {
             )
             .await
             {
-                warn!(error = %error, stage = "recovery", "periodic pending Redis recovery failed");
+                Ok(()) => {}
+                Err(PendingRecoveryError::Redis(error)) if is_reconnectable_timeout(&error) => {
+                    warn!(
+                        error = %error,
+                        stage = "recovery",
+                        status = "timeout",
+                        "periodic pending Redis recovery timed out; reconnecting"
+                    );
+                    reconnect_redis_queue(&mut redis_queue).await?;
+                }
+                Err(error) => {
+                    warn!(error = %error, stage = "recovery", "periodic pending Redis recovery failed");
+                }
             }
             last_recovery = std::time::Instant::now();
+        }
+    }
+}
+
+async fn reconnect_redis_queue(redis_queue: &mut RedisQueue) -> Result<(), String> {
+    redis_queue
+        .reconnect()
+        .await
+        .map_err(|error| format!("Redis reconnect failed after timeout: {error}"))?;
+    redis_queue
+        .ensure_group()
+        .await
+        .map_err(|error| format!("Redis group check failed after reconnect: {error}"))?;
+    info!(
+        stage = "redis_reconnect",
+        status = "connected",
+        "Redis connection refreshed"
+    );
+    Ok(())
+}
+
+enum PendingRecoveryError {
+    Redis(RedisQueueError),
+    Processing(String),
+}
+
+impl std::fmt::Display for PendingRecoveryError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Redis(error) => write!(formatter, "{error}"),
+            Self::Processing(error) => write!(formatter, "{error}"),
         }
     }
 }
@@ -998,11 +1053,11 @@ async fn recover_and_process_pending_messages(
     redis_queue: &mut RedisQueue,
     worker_config: &config::WorkerConfig,
     s3_client: &aws_sdk_s3::Client,
-) -> Result<(), String> {
+) -> Result<(), PendingRecoveryError> {
     let pending_messages = redis_queue
         .recover_pending()
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(PendingRecoveryError::Redis)?;
     if !pending_messages.is_empty() {
         info!(
             count = pending_messages.len(),
@@ -1013,7 +1068,9 @@ async fn recover_and_process_pending_messages(
     }
 
     for message in pending_messages {
-        process_redis_message(repository, redis_queue, worker_config, s3_client, message).await?;
+        process_redis_message(repository, redis_queue, worker_config, s3_client, message)
+            .await
+            .map_err(PendingRecoveryError::Processing)?;
     }
 
     Ok(())

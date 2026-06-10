@@ -39,6 +39,7 @@ pub enum RedisPayloadError {
 }
 
 pub struct RedisQueue {
+    redis_url: String,
     connection: MultiplexedConnection,
     stream: String,
     group: String,
@@ -56,11 +57,18 @@ impl RedisQueue {
         let connection = client.get_multiplexed_async_connection().await?;
 
         Ok(Self {
+            redis_url: redis_url.to_string(),
             connection,
             stream: stream.into(),
             group: group.into(),
             consumer: consumer.into(),
         })
+    }
+
+    pub async fn reconnect(&mut self) -> Result<(), RedisQueueError> {
+        let client = redis::Client::open(self.redis_url.as_str())?;
+        self.connection = client.get_multiplexed_async_connection().await?;
+        Ok(())
     }
 
     pub async fn ensure_group(&mut self) -> Result<(), RedisQueueError> {
@@ -97,7 +105,11 @@ impl RedisQueue {
 
         let reply = match result {
             Ok(reply) => reply,
-            Err(error) if error.is_timeout() => None,
+            Err(error) if error.is_timeout() => {
+                return Err(RedisQueueError::Timeout {
+                    operation: "XREADGROUP",
+                })
+            }
             Err(error) => return Err(error.into()),
         };
 
@@ -133,7 +145,11 @@ impl RedisQueue {
 
             let reply = match result {
                 Ok(reply) => reply,
-                Err(error) if error.is_timeout() => break,
+                Err(error) if error.is_timeout() => {
+                    return Err(RedisQueueError::Timeout {
+                        operation: "XAUTOCLAIM",
+                    })
+                }
                 Err(error) => return Err(error.into()),
             };
 
@@ -275,6 +291,10 @@ fn is_busygroup(error: &RedisError) -> bool {
     error.to_string().contains("BUSYGROUP")
 }
 
+pub fn is_reconnectable_timeout(error: &RedisQueueError) -> bool {
+    matches!(error, RedisQueueError::Timeout { .. })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,6 +307,25 @@ mod tests {
                 .map(|(field, value)| (field.to_string(), value.to_string()))
                 .collect(),
         }
+    }
+
+    #[test]
+    fn timeout_errors_are_reconnectable() {
+        let error = RedisQueueError::Timeout {
+            operation: "XREADGROUP",
+        };
+
+        assert!(is_reconnectable_timeout(&error));
+    }
+
+    #[test]
+    fn generic_redis_errors_are_not_reconnectable_timeouts() {
+        let error = RedisQueueError::Redis(redis::RedisError::from((
+            redis::ErrorKind::AuthenticationFailed,
+            "authentication failed",
+        )));
+
+        assert!(!is_reconnectable_timeout(&error));
     }
 
     #[test]
@@ -422,6 +461,70 @@ mod tests {
         );
 
         queue.ack(&message_id).await.expect("ack message");
+    }
+
+    #[tokio::test]
+    async fn reads_after_idle_poll_and_reconnect_when_redis_is_available() {
+        let Some(mut queue) = redis_queue_or_skip("consumer-a").await else {
+            return;
+        };
+        queue.ensure_group().await.expect("create group");
+
+        let empty_messages = queue.read_new().await.expect("idle read");
+        assert!(empty_messages.is_empty());
+
+        queue.reconnect().await.expect("reconnect");
+        queue
+            .ensure_group()
+            .await
+            .expect("reuse group after reconnect");
+
+        let job_id = Uuid::new_v4();
+        let message_id = xadd(&mut queue, job_id).await;
+
+        let messages = queue.read_new().await.expect("read after reconnect");
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].message_id, message_id);
+
+        queue.ack(&message_id).await.expect("ack message");
+    }
+
+    #[tokio::test]
+    async fn pending_recovery_still_recovers_after_reconnect_when_redis_is_available() {
+        let Some(mut original_queue) = redis_queue_or_skip("consumer-a").await else {
+            return;
+        };
+        original_queue.ensure_group().await.expect("create group");
+
+        let redis_url = std::env::var("REDIS_URL").expect("redis url from fixture");
+        let stream = original_queue.stream.clone();
+        let group = original_queue.group.clone();
+
+        let job_id = Uuid::new_v4();
+        let message_id = xadd(&mut original_queue, job_id).await;
+
+        let messages = original_queue.read_new().await.expect("read message");
+        assert_eq!(messages.len(), 1);
+
+        let mut recovery_queue = RedisQueue::connect(&redis_url, stream, group, "consumer-b")
+            .await
+            .expect("connect recovery consumer");
+        recovery_queue
+            .reconnect()
+            .await
+            .expect("reconnect recovery");
+        let recovered = recovery_queue
+            .recover_pending_with_min_idle(0, 10)
+            .await
+            .expect("recover pending message after reconnect");
+
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].message_id, message_id);
+
+        recovery_queue
+            .ack(&message_id)
+            .await
+            .expect("ack recovered");
     }
 
     #[tokio::test]
