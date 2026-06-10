@@ -47,39 +47,28 @@ pub async fn encode_h264_hls(
             message: format!("failed to create h264 variant dir: {error}"),
         })?;
 
-    let segment_filename = variant_dir.join("seg_%05d.m4s");
+    let segment_filename = variant_dir.join(format!(
+        "seg_%05d.{}",
+        segment_extension(&encoder_config.hls_segment_type)
+    ));
     let playlist_path = variant_dir.join("index.m3u8");
 
-    let args = [
-        "-y".to_string(),
-        "-i".to_string(),
-        input_path.to_string_lossy().into_owned(),
-        "-c:v".to_string(),
-        "libx264".to_string(),
-        "-preset".to_string(),
-        encoder_config.h264_preset.clone(),
-        "-crf".to_string(),
-        encoder_config.h264_crf.to_string(),
-        "-pix_fmt".to_string(),
-        "yuv420p".to_string(),
-        "-c:a".to_string(),
-        "aac".to_string(),
-        "-b:a".to_string(),
-        encoder_config.audio_bitrate.clone(),
-        "-f".to_string(),
-        "hls".to_string(),
-        "-hls_time".to_string(),
-        encoder_config.hls_segment_seconds.to_string(),
-        "-hls_playlist_type".to_string(),
-        "vod".to_string(),
-        "-hls_segment_type".to_string(),
-        encoder_config.hls_segment_type.clone(),
-        "-hls_fmp4_init_filename".to_string(),
-        "init.mp4".to_string(),
-        "-hls_segment_filename".to_string(),
-        segment_filename.to_string_lossy().into_owned(),
-        playlist_path.to_string_lossy().into_owned(),
-    ];
+    let args = hls_args(
+        input_path,
+        &segment_filename,
+        &playlist_path,
+        encoder_config,
+        &[
+            "-c:v".to_string(),
+            "libx264".to_string(),
+            "-preset".to_string(),
+            encoder_config.h264_preset.clone(),
+            "-crf".to_string(),
+            encoder_config.h264_crf.to_string(),
+            "-pix_fmt".to_string(),
+            "yuv420p".to_string(),
+        ],
+    );
 
     run_ffmpeg(
         &encoder_config.ffmpeg_path,
@@ -105,39 +94,28 @@ pub async fn encode_av1_hls(
             message: format!("failed to create av1 variant dir: {error}"),
         })?;
 
-    let segment_filename = variant_dir.join("seg_%05d.m4s");
+    let segment_filename = variant_dir.join(format!(
+        "seg_%05d.{}",
+        segment_extension(&encoder_config.hls_segment_type)
+    ));
     let playlist_path = variant_dir.join("index.m3u8");
 
-    let args = [
-        "-y".to_string(),
-        "-i".to_string(),
-        input_path.to_string_lossy().into_owned(),
-        "-c:v".to_string(),
-        encoder_config.av1_encoder.clone(),
-        "-preset".to_string(),
-        encoder_config.av1_preset.to_string(),
-        "-crf".to_string(),
-        encoder_config.av1_crf.to_string(),
-        "-pix_fmt".to_string(),
-        "yuv420p10le".to_string(),
-        "-c:a".to_string(),
-        "aac".to_string(),
-        "-b:a".to_string(),
-        encoder_config.audio_bitrate.clone(),
-        "-f".to_string(),
-        "hls".to_string(),
-        "-hls_time".to_string(),
-        encoder_config.hls_segment_seconds.to_string(),
-        "-hls_playlist_type".to_string(),
-        "vod".to_string(),
-        "-hls_segment_type".to_string(),
-        encoder_config.hls_segment_type.clone(),
-        "-hls_fmp4_init_filename".to_string(),
-        "init.mp4".to_string(),
-        "-hls_segment_filename".to_string(),
-        segment_filename.to_string_lossy().into_owned(),
-        playlist_path.to_string_lossy().into_owned(),
-    ];
+    let args = hls_args(
+        input_path,
+        &segment_filename,
+        &playlist_path,
+        encoder_config,
+        &[
+            "-c:v".to_string(),
+            encoder_config.av1_encoder.clone(),
+            "-preset".to_string(),
+            encoder_config.av1_preset.to_string(),
+            "-crf".to_string(),
+            encoder_config.av1_crf.to_string(),
+            "-pix_fmt".to_string(),
+            "yuv420p10le".to_string(),
+        ],
+    );
 
     run_ffmpeg(
         &encoder_config.ffmpeg_path,
@@ -148,6 +126,73 @@ pub async fn encode_av1_hls(
     .await?;
 
     Ok(playlist_path)
+}
+
+fn hls_args(
+    input_path: &Path,
+    segment_filename: &Path,
+    playlist_path: &Path,
+    encoder_config: &EncoderConfig,
+    video_args: &[String],
+) -> Vec<String> {
+    let mut args = vec![
+        "-y".to_string(),
+        "-fflags".to_string(),
+        "+genpts".to_string(),
+        "-i".to_string(),
+        input_path.to_string_lossy().into_owned(),
+    ];
+
+    args.extend(video_args.iter().cloned());
+    args.extend([
+        "-force_key_frames".to_string(),
+        format!(
+            "expr:gte(t,n_forced*{})",
+            encoder_config.hls_segment_seconds
+        ),
+        "-sc_threshold".to_string(),
+        "0".to_string(),
+        "-c:a".to_string(),
+        "aac".to_string(),
+        "-b:a".to_string(),
+        encoder_config.audio_bitrate.clone(),
+        "-af".to_string(),
+        "aresample=async=1:first_pts=0".to_string(),
+        "-avoid_negative_ts".to_string(),
+        "make_zero".to_string(),
+        "-f".to_string(),
+        "hls".to_string(),
+        "-hls_time".to_string(),
+        encoder_config.hls_segment_seconds.to_string(),
+        "-hls_playlist_type".to_string(),
+        "vod".to_string(),
+        "-hls_flags".to_string(),
+        "independent_segments".to_string(),
+        "-hls_segment_type".to_string(),
+        encoder_config.hls_segment_type.clone(),
+    ]);
+
+    if encoder_config.hls_segment_type == "fmp4" {
+        args.extend([
+            "-hls_fmp4_init_filename".to_string(),
+            "init.mp4".to_string(),
+        ]);
+    }
+
+    args.extend([
+        "-hls_segment_filename".to_string(),
+        segment_filename.to_string_lossy().into_owned(),
+        playlist_path.to_string_lossy().into_owned(),
+    ]);
+
+    args
+}
+
+fn segment_extension(hls_segment_type: &str) -> &'static str {
+    match hls_segment_type {
+        "mpegts" => "ts",
+        _ => "m4s",
+    }
 }
 
 async fn run_ffmpeg(

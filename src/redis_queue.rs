@@ -81,7 +81,7 @@ impl RedisQueue {
     }
 
     pub async fn read_new(&mut self) -> Result<Vec<RedisStreamMessage>, RedisQueueError> {
-        let reply: Option<StreamReadReply> = redis::cmd("XREADGROUP")
+        let result: RedisResult<Option<StreamReadReply>> = redis::cmd("XREADGROUP")
             .arg("GROUP")
             .arg(&self.group)
             .arg(&self.consumer)
@@ -93,7 +93,13 @@ impl RedisQueue {
             .arg(&self.stream)
             .arg(">")
             .query_async(&mut self.connection)
-            .await?;
+            .await;
+
+        let reply = match result {
+            Ok(reply) => reply,
+            Err(error) if error.is_timeout() => None,
+            Err(error) => return Err(error.into()),
+        };
 
         Ok(reply
             .map(|reply| stream_read_reply_to_messages(reply, &self.stream))
@@ -114,7 +120,7 @@ impl RedisQueue {
         let mut messages = Vec::new();
 
         loop {
-            let reply: StreamAutoClaimReply = redis::cmd("XAUTOCLAIM")
+            let result: RedisResult<StreamAutoClaimReply> = redis::cmd("XAUTOCLAIM")
                 .arg(&self.stream)
                 .arg(&self.group)
                 .arg(&self.consumer)
@@ -123,7 +129,13 @@ impl RedisQueue {
                 .arg("COUNT")
                 .arg(count)
                 .query_async(&mut self.connection)
-                .await?;
+                .await;
+
+            let reply = match result {
+                Ok(reply) => reply,
+                Err(error) if error.is_timeout() => break,
+                Err(error) => return Err(error.into()),
+            };
 
             messages.extend(
                 reply

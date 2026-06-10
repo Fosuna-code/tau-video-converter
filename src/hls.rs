@@ -46,6 +46,7 @@ pub fn validate_playlist_content(
 ) -> Result<(), HlsError> {
     let mut segment_count = 0;
     let mut has_init = false;
+    let mut requires_init = false;
 
     for line in content.lines() {
         let line = line.trim();
@@ -56,6 +57,7 @@ pub fn validate_playlist_content(
 
         if let Some(uri) = ext_x_map_uri(line) {
             validate_relative_uri(uri, variant)?;
+            requires_init = true;
 
             let file_path = base_dir.join(uri);
             if !file_path.exists() {
@@ -86,11 +88,14 @@ pub fn validate_playlist_content(
         if line == "init.mp4" || line.ends_with("/init.mp4") {
             has_init = true;
         } else if line.ends_with(".m4s") {
+            requires_init = true;
+            segment_count += 1;
+        } else if line.ends_with(".ts") {
             segment_count += 1;
         }
     }
 
-    if !has_init {
+    if requires_init && !has_init {
         return Err(HlsError::PlaylistValidation {
             variant: variant.to_string(),
             message: "playlist missing init.mp4 reference".to_string(),

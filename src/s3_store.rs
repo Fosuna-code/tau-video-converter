@@ -137,6 +137,7 @@ pub fn content_type_for_path(path: &Path) -> &'static str {
     match extension {
         "m3u8" => "application/vnd.apple.mpegurl",
         "m4s" | "mp4" => "video/mp4",
+        "ts" => "video/mp2t",
         _ => "application/octet-stream",
     }
 }
@@ -315,7 +316,7 @@ async fn verify_variant_has_segment(
         .contents()
         .iter()
         .filter_map(|obj| obj.key())
-        .any(|key| key.ends_with(".m4s"));
+        .any(|key| key.ends_with(".m4s") || key.ends_with(".ts"));
 
     if !has_segment {
         return Err(S3Error::VerificationFailed {
@@ -412,6 +413,12 @@ mod tests {
     fn content_type_for_m4s() {
         let path = Path::new("seg_00000.m4s");
         assert_eq!(content_type_for_path(path), "video/mp4");
+    }
+
+    #[test]
+    fn content_type_for_ts() {
+        let path = Path::new("seg_00000.ts");
+        assert_eq!(content_type_for_path(path), "video/mp2t");
     }
 
     #[test]
